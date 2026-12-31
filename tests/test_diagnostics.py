@@ -138,7 +138,66 @@ os.write(2,b'XamlParseException')
 subprocess.Popen([sys.executable,'-c','import time;time.sleep(2)'])
 sys.exit(9)""")
         self.assertEqual(r.code,9)
+        self.assertTrue(r.limited)
         self.assertLess(time.monotonic()-before,1.8)
+
+    def test_child_error_after_loader_success(self):
+        r=self.launch("""import subprocess
+child="import time; time.sleep(.8); print('err:module:import_dll Library MSVCR100.dll not found'); exit(53)"
+subprocess.Popen([sys.executable,'-c',child])
+""",save=True)
+        self.assertEqual(r.code,0)
+        self.assertTrue(r.late_output)
+        self.assertFalse(r.limited)
+        self.assertIn("дочерней",r.summary())
+        self.assertEqual(r.dll,"MSVCR100.dll")
+        self.assertIn("import",r.causes)
+        self.assertEqual(w.load_traces(w.trace_dir()),[r])
+
+    def test_service_pipe_is_bounded_even_on_zero(self):
+        with patch.object(w,"FOLLOW_SECONDS",.25):
+            r=self.launch("""import subprocess
+subprocess.Popen([sys.executable,'-c','import time;time.sleep(3)'])""")
+        self.assertTrue(r.limited)
+        self.assertEqual(r.code,0)
+        self.assertIn("поздние",r.summary())
+        self.assertNotIn("без ошибки",r.heading)
+
+    def test_middle_dll_is_retained_and_private(self):
+        r=self.launch("""print('X'*180000)
+print('err:module:import_dll Library InternalApp.dll not found')
+print('Y'*180000)
+sys.exit(53)""",save=True)
+        self.assertNotIn("InternalApp",r.log)
+        self.assertEqual(r.dll,"InternalApp.dll")
+        self.assertNotIn("InternalApp",r.summary())
+        self.assertEqual(w.load_traces(w.trace_dir()),[r])
+        cap=w.Capture()
+        cap.feed(b"err:module:import_dll Library MSV")
+        cap.feed(b"CP90.dll not found")
+        self.assertEqual(cap.dll,"MSVCP90.dll")
+
+    def test_service_noise_is_not_primary(self):
+        r=self.launch("""print('permission denied')
+print('unhandled page fault')
+sys.exit(1)""")
+        self.assertEqual(r.causes,("crash","access"))
+        r=self.launch("print('access is denied')")
+        self.assertEqual(r.code,0)
+        self.assertNotIn("Отказано",r.heading)
+        r=self.launch("print('Bad exe format, then fatal status c0000135');sys.exit(1)")
+        self.assertEqual(r.causes[0],"import")
+
+    def test_beta2_and_invalid_saved_dll(self):
+        r=self.launch("pass",save=True)
+        f=w.trace_files(w.trace_dir())[0]
+        data=json.loads(f.read_text())
+        for key in ("late_output","limited","dll"):
+            del data[key]
+        f.write_text(json.dumps(data))
+        self.assertEqual(w.load_traces(w.trace_dir()),[r])
+        f.write_text(json.dumps(dict(data,dll="C:/untrusted.dll")))
+        self.assertFalse(w.load_traces(w.trace_dir()))
 
     def test_read_only_storage_with_distinct_programs(self):
         root=self.root/"volume"

@@ -161,6 +161,30 @@ class Window(unittest.TestCase):
         self.confirm("Снять")
         self.assertIsNone(ui.manager.reg.read("HID 1234:ABCD"))
 
+    def test_hid_probe_confirm_and_preview(self):
+        ui = self.ui
+        ui.search.set_text("abcd")
+        self.until(lambda: ui.rows.get_selected_row().obj == self.devices[1])
+        first = self.devices[1]
+        with patch.object(w,"run_probe",return_value=(
+                "win64",(w.ProbeResult("HID:1234:ABCD",2),))) as run:
+            self.click("Что видит Windows…")
+            self.confirm("Отмена")
+            run.assert_not_called()
+            self.click("Что видит Windows…")
+            self.click("Проверить")
+            self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None
+                       and ui.win.get_visible_dialog().get_heading()=="Что видит Windows")
+            run.assert_called_once_with(ui.manager,{"HID:1234:ABCD":first.path})
+            with patch.object(ui,"copy") as copy:
+                self.confirm("Копировать")
+                report=copy.call_args[0][0]
+                self.assertIn("HID:1234:ABCD",report)
+                self.assertIn("интерфейсов HID · 2",report)
+                for private in (self.port,str(self.prefix)):
+                    self.assertNotIn(private,report)
+        self.assertFalse(ui.manager.state.exists())
+
     def test_composite_interfaces_and_search(self):
         ui = self.ui
         self.devices[:] = [w.replace(d,parent="2-1",vidpid="1234:ABCD",interface=str(i))
@@ -374,14 +398,24 @@ class Window(unittest.TestCase):
         self.confirm("Применить")
         ui.program_form(exe)
         switches=[c for c in widgets(ui.win.get_visible_dialog()) if isinstance(c,w.Adw.SwitchRow)]
-        self.assertEqual(len(switches),2)
+        self.assertEqual(len(switches),3)
         self.assertFalse(switches[1].get_sensitive())
+        self.assertFalse(switches[2].get_sensitive())
         switches[0].set_active(True)
         self.assertTrue(switches[1].get_sensitive())
+        self.assertTrue(switches[2].get_sensitive())
+        self.assertFalse(switches[2].get_active())
         switches[1].set_active(True)
+        switches[2].set_active(True)
         self.confirm("Сохранить")
         self.assertEqual(w.load_programs()["Tool"].bindings["D:"]["access"],"rw")
+        self.assertEqual(w.load_programs()["Tool"].bindings["D:"]["api"],"removable")
+        self.assertNotIn("api",ui.history["D:"]["rule"])
         self.assertNotIn("access",ui.history["D:"]["rule"])
+        self.click("Изменить профиль…")
+        self.assertTrue(all(c.get_active() for c in widgets(ui.win.get_visible_dialog())
+                            if isinstance(c,w.Adw.SwitchRow)))
+        self.confirm("Сохранить")
         self.assertFalse(list(folder.iterdir()))
 
     def test_edit_offline_program_keeps_required_device(self):
