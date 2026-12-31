@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Диспетчер устройств Wine (GNOME)
+Comment=USB, HID, порты и диски для Wine и Bottles
+Exec=/usr/bin/wine-devices-gnome
+Icon=io.github.GeorgiRim.WineDevices
+StartupWMClass=io.github.GeorgiRim.WineDevices
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=Wine;Bottles;COM;USB;HID;LPT;Порты;

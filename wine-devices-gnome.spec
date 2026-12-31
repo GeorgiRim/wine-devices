@@ -1,0 +1,44 @@
+%global appid io.github.GeorgiRim.WineDevices
+Name:           wine-devices-gnome
+Version:        2.0.1
+Release:        1%{?dist}
+Summary:        Device manager for Wine and Bottles on GNOME
+License:        LicenseRef-Unspecified
+BuildArch:      noarch
+Source0:        %{name}.py
+Source1:        %{appid}.desktop
+Source2:        %{appid}.svg
+Source3:        README.md
+BuildRequires:  desktop-file-utils
+BuildRequires:  python3 >= 3.10
+Requires:       python3 >= 3.10
+Requires:       python3-gobject
+Requires:       gtk4 >= 4.10
+Requires:       libadwaita >= 1.5
+Requires:       acl
+Requires:       polkit
+Requires:       /usr/bin/udevadm
+Suggests:       wine
+
+%description
+Native GTK 4 and libadwaita application for managing COM and LPT ports,
+HID access, drives and permissions across Wine prefixes and Bottles.
+No device access is granted during installation.
+
+%prep
+%build
+%install
+install -Dpm0755 %{SOURCE0} %{buildroot}%{_bindir}/%{name}
+install -Dpm0644 %{SOURCE1} %{buildroot}%{_datadir}/applications/%{appid}.desktop
+install -Dpm0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
+install -Dpm0644 %{SOURCE3} %{buildroot}%{_datadir}/doc/%{name}/README.md
+
+%check
+desktop-file-validate %{buildroot}%{_datadir}/applications/%{appid}.desktop
+%{buildroot}%{_bindir}/%{name} --self-test
+
+%files
+%{_bindir}/%{name}
+%{_datadir}/applications/%{appid}.desktop
+%{_datadir}/icons/hicolor/scalable/apps/%{appid}.svg
+%doc %{_datadir}/doc/%{name}
