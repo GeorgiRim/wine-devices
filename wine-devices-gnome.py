@@ -15,16 +15,19 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import stat
+import struct
 import subprocess as sp
 import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 TITLE = "Диспетчер устройств Wine"
-VERSION = "2.3.0-beta.1"
+VERSION = "2.3.0-beta.2"
 SESSION = os.urandom(12).hex()
 APP = "wine-devices-gnome"
 APP_ID = "io.github.GeorgiRim.WineDevices"
@@ -582,7 +585,7 @@ def folder_hint(path):
     return shlex.join(["flatpak","override","--user", "--filesystem="+str(p)+":ro", FLAT_ID])
 
 
-def check_destination(pr, device, target):
+def check_destination(pr, device, target,require_write=False):
     pr.check()
     if pr.kind == "flatpak":
         if device.kind == "drive" and Path.home().resolve().is_relative_to(resolved(target)):
@@ -590,6 +593,8 @@ def check_destination(pr, device, target):
         alias = device.kind in ("com","lpt") and device.path!=target
         states = sandbox_status(pr, [target,device.path] if alias else [target])
         state = states[0]
+        if require_write and state=="read":
+            raise Problem("В Bottles Flatpak том доступен только для чтения. Профилю нужна запись. Проверь разрешения на эту папку в Flatpak.")
         if state != "rw" and not (state == "read" and device.kind == "drive"):
             if device.kind=="drive":
                 ending = "Открой подсказку о доступе к папке."
@@ -600,7 +605,7 @@ def check_destination(pr, device, target):
             raise Problem(f"Flatpak · {RIGHTS[state]}\n{target}\n{ending}")
 
 
-def invocation(pr, loader, program, *args, cwd="/"):
+def invocation(pr, loader, program, *args, cwd="/", debug="-all"):
     pr.check()
     if pr.kind == "wine":
         return [get_loader(loader), program, *args]
@@ -615,7 +620,7 @@ def invocation(pr, loader, program, *args, cwd="/"):
     if any(x not in ("read","rw") for x in sandbox_status(pr, files)):
         raise Problem("Раннер или EXE не виден из Bottles. Выбери программу внутри drive_c.")
     return [*flatpak_cmd("--command="+exe, "--env=WINEPREFIX="+str(pr.path),
-                         "--env=WINEDEBUG=-all", "--cwd="+str(cwd)), program, *args]
+                         "--env=WINEDEBUG="+debug, "--cwd="+str(cwd)), program, *args]
 
 
 def available_slots(d, manager, history, links):
@@ -1508,11 +1513,12 @@ def cli():
 
 FILTERS = (("all","Все устройства"), ("com","COM и LPT"), ("hid","HID"),
            ("usb","Другие USB"), ("drive","Диски и папки"), ("links","Назначения"),
-           ("programs","Профили программ"), ("recent","Недавно подключённые"))
+           ("programs","Профили программ"), ("recent","Недавно подключённые"),
+           ("runs","Журнал запусков"))
 SYMBOLS = {"com":"network-wired-symbolic", "lpt":"printer-symbolic",
            "drive":"drive-removable-media-symbolic", "hid":"input-gaming-symbolic",
            "usb":"drive-harddisk-usb-symbolic", "links":"insert-link-symbolic",
-           "programs":"application-x-executable-symbolic"}
+           "programs":"application-x-executable-symbolic","runs":"document-open-recent-symbolic"}
 
 
 def config_file():
@@ -1543,24 +1549,491 @@ def prepare_standard(loader):
     return profile_for(path)
 
 
-def start_program(pr, loader, program):
+def read_small(path, limit):
+    if not path.is_file() or path.stat().st_size > limit:
+        raise ValueError()
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError()
+    return data
+
+
+def pe_header(path):
+    """Только заголовки и флаги CLI. Не загружаем код и не исполняем импорты."""
+    if not path.is_file():
+        raise ValueError()
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+
+        def read(off, count):
+            if off < 0 or off + count > size:
+                raise ValueError()
+            f.seek(off)
+            data = f.read(count)
+            if len(data) != count:
+                raise ValueError()
+            return data
+
+        def u32(off):
+            return struct.unpack("<I", read(off, 4))[0]
+
+        if read(0, 2) != b"MZ":
+            raise ValueError()
+        offset = u32(60)
+        if offset < 64 or read(offset, 4) != b"PE\x00\x00":
+            raise ValueError()
+        machine, count, hsize, flags = struct.unpack("<HH12xHH", read(offset+4, 20))
+        if not (flags & 2) or not 1 <= count <= 96:
+            raise ValueError()
+        opt = offset + 24
+        magic = struct.unpack("<H", read(opt, 2))[0]
+        if magic not in (0x10b, 0x20b):
+            raise ValueError()
+        directory = 96 if magic == 0x10b else 112
+        if hsize < directory:
+            raise ValueError()
+        sections = read(opt + hsize, count * 40)
+        machine_name = {0x14c:"I386", 0x8664:"AMD64", 0xaa64:"ARM64"}.get(machine,hex(machine))
+        result = ("PE32" if directory == 96 else "PE32+") + " / " + machine_name
+        if u32(opt+directory-4) > 14:
+            if hsize < directory + 15*8:
+                raise ValueError()
+            rva = u32(opt+directory+14*8)
+            if rva:
+                cli = None
+                for off in range(0,len(sections),40):
+                    base, length, start = struct.unpack_from("<III",sections,off+12)
+                    if base <= rva and rva-base+20 <= length:
+                        cli = start + rva-base
+                        break
+                if cli is None or u32(cli) < 20:
+                    raise ValueError()
+                bits = u32(cli + 16)
+                result += " / CLR"
+                if machine == 0x14c:
+                    if bits & 0x20000:
+                        result += " / предпочтение 32 бит"
+                    elif bits & 2:
+                        result += " / требуются 32 бита"
+                    elif bits & 1:
+                        result += " / возможен AnyCPU"
+        return result, bool(flags & 0x2000)
+
+
+def registry_snapshot(path, wanted):
+    sections = {k:{} for k in wanted}
+    arch, section = "", None
+    if not path.is_file() or path.stat().st_size > 128*1024*1024:
+        raise ValueError()
+    with path.open(encoding="utf-8",errors="replace") as f:
+        for line in f:
+            if line.startswith("#arch="):
+                arch = line[6:].strip()
+            elif line.startswith("["):
+                section = sections.get(line[1:].partition("]")[0].replace("\\\\","\\").lower())
+            elif section is not None and line.startswith('"'):
+                pair = re.fullmatch(r'"([^"]+)"=(?:"([^"]*)"|dword:([0-9a-f]{8}))',line.strip(),re.I)
+                if pair:
+                    section[pair[1].lower()] = pair[2] if pair[3] is None else int(pair[3],16)
+    return arch, sections
+
+
+@dataclass(frozen=True)
+class Inspection:
+    image: str
+    details: tuple
+    warnings: tuple
+
+    def text(self):
+        return "\n".join((self.image,*self.details,*("• "+msg for msg in self.warnings)))
+
+
+def runtime_target(path):
+    data = read_small(path,2_000_000)
+    if b"<!doctype" in data.replace(b"\0",b"").lower():
+        raise ValueError()
+    for element in ET.fromstring(data).iter():
+        if element.tag.split("}")[-1].lower()!="supportedruntime":
+            continue
+        version = element.get("version","").lower()
+        match = re.fullmatch(r"\.NETFramework,Version=v([0-9.]{1,14})(?:,Profile=\w+)?",
+                             element.get("sku","").replace(" ",""),re.I)
+        return (version if re.fullmatch(r"v[.0-9]{1,14}",version) else "?",match[1] if match else "?")
+    return None
+
+
+def inspect_exe(pr,exe):
+    """Read only local metadata. No Windows process, registry writes or installation."""
+    exe = Path(exe)
+    if not exe.is_file() or not os.access(exe,os.R_OK):
+        raise Problem("EXE недоступен. Выбери установленную программу заново.")
+    try:
+        image,is_dll = pe_header(exe)
+    except (OSError,ValueError) as exc:
+        raise Problem("Не удалось прочитать заголовок Windows PE. Проверь EXE и целостность установки.") from exc
+    if is_dll:
+        raise Problem("Файл помечен как DLL. Выбери исполняемый файл программы.")
+    details,warnings = [],[]
+    evac = exe.name.lower()=="itc.evac.exe"
+    if evac and "windows/installer/" in exe.as_posix().lower():
+        warnings.append("Это копия из Windows Installer. Для EVAC выбери ITC.EVAC.exe из Program Files.")
+    cfg = exe.with_name(exe.name+".config")
+    target = None
+    if cfg.is_file():
+        try:
+            target = runtime_target(cfg)
+        except (OSError,ValueError,LookupError,ET.ParseError):
+            warnings.append("Не удалось прочитать файл .exe.config.")
+    if target:
+        details.append("Запрошено · CLR "+target[0]+(" · .NET Framework "+target[1] if target[1]!="?" else ""))
+    if evac and target!=("v4.0","4.5"):
+        warnings.append("Не подтверждён целевой .NET Framework 4.5 в ITC.EVAC.exe.config. Уточни версию EVAC.")
+    full = r"microsoft\net framework setup\ndp\v4\full"
+    keys = ["software\\"+full,"software\\wow6432node\\"+full]
+    try:
+        arch,system = registry_snapshot(pr.path/"system.reg",keys)
+    except (OSError,ValueError):
+        arch,system = "",{}
+    if arch in ("win32","win64"):
+        details.append("Префикс · "+arch)
+    else:
+        warnings.append("Архитектура префикса не указана в system.reg.")
+    if arch=="win32" and image.startswith("PE32+"):
+        raise Problem("64-битный EXE не запустится в префиксе win32. Выбери префикс win64.")
+    if evac or target or "CLR" in image:
+        for i,key in enumerate(keys):
+            if i and arch=="win32":
+                break
+            data = system.get(key,{})
+            release = data.get("release")
+            branch = "Wow6432Node" if i else "основная ветка"
+            if isinstance(release,int) and data.get("install")==1:
+                details.append(f".NET Full · {branch} · Release {release}"+(" (4.5)" if release==378389 else ""))
+            else:
+                release = 0
+            if (evac or (target and target[1]=="4.5")) and release<378389:
+                warnings.append("В реестре не подтверждён Microsoft .NET 4.5+ · "+branch+". Возможен Wine Mono.")
+        details.append("Запись в реестре не подтверждает загрузку CLR. Её можно проверить по журналу.")
+    if evac:
+        app = r"software\wine\appdefaults\itc.evac.exe"
+        lib = r"\dlloverrides"
+        global_lib = r"software\wine\dlloverrides"
+        try:
+            _, user = registry_snapshot(pr.path/"user.reg",[app,app+lib,global_lib])
+            win = user[app].get("version","")
+            if isinstance(win,str) and re.fullmatch(r"win[a-z0-9]{1,12}",win):
+                details.append("Windows для EVAC · "+win)
+            for section,dll in ((app+lib,"msvcr100_clr0400"),(global_lib,"mscoree")):
+                if user[section].get(dll)=="native":
+                    details.append(dll+" · native"+(" для всего префикса" if section==global_lib else " для EVAC"))
+                else:
+                    warnings.append("В образце EVAC задано "+dll+" = native. Сравни загрузку DLL перед изменениями.")
+        except (OSError,ValueError):
+            warnings.append("Не удалось проверить параметры EVAC в user.reg.")
+        for folder,clr,arch_name in (("syswow64","Framework","I386"),("system32","Framework64","AMD64")):
+            if arch!="win64":
+                continue
+            win = pr.path/"drive_c/windows"
+            for file in (win/folder/"mscoree.dll",win/folder/"msvcr100_clr0400.dll",
+                         win/"Microsoft.NET"/clr/"v4.0.30319/clr.dll"):
+                try:
+                    dll,flag = pe_header(file)
+                    if arch_name not in dll or not flag:
+                        raise ValueError()
+                except (OSError,ValueError):
+                    warnings.append(f"Проверь {file.name} · {arch_name}. Не подтверждён формат DLL.")
+        details.append("После появления окна входа проверь IP контроллера и маршрут Ethernet.")
+    if pr.kind=="wine" and os.environ.get("WINEDLLOVERRIDES"):
+        warnings.append("WINEDLLOVERRIDES задана в окружении диспетчера. Она может менять порядок загрузки DLL.")
+    return Inspection(image,tuple(details),tuple(warnings))
+
+
+TRACE = "-all,err+all,trace+loaddll"
+LOG_LIMIT = 256*1024
+HISTORY_LIMIT = 10
+# Cause, suggestion and search terms. The clipboard summary uses only fixed strings.
+CAUSES = {
+    "format": ("Неверный формат EXE или DLL",
+               "Сверь архитектуру EXE, зависимостей и префикса. Проверь исходный установщик.",
+               ("c000007b","badimageformatexception","bad exe format","invalid image format")),
+    "import": ("Не удалось загрузить DLL",
+               "Найди первую строку import_dll. Проверь компоненты программы и разрядность DLL. Используй установщик производителя.",
+               ("err:module:import_dll","c0000135","status_dll_not_found","dllnotfoundexception")),
+    "clr": ("Не удалось запустить среду .NET",
+            "Сопоставь .exe.config и загруженные mscoree.dll и clr.dll. Проверь, какая реализация .NET выбрана в префиксе.",
+            ("wine mono is not installed","could not load wine-mono","failed to load the runtime",
+             "err:mscoree:","0x80131700","could not load clr")),
+    "assembly": ("Не загрузилась сборка .NET",
+                 "Уточни имя и версию сборки во вложенном исключении. Проверь DLL рядом с EXE и рабочий каталог.",
+                 ("could not load file or assembly","system.io.fileloadexception")),
+    "method": ("Вызван нереализованный метод",
+               "Найди имя метода в стеке. Сравни реализацию .NET и версию Wine в тестовом префиксе.",
+               ("system.notimplementedexception","unimplemented function ")),
+    "xaml": ("Ошибка при загрузке интерфейса XAML",
+             "Проверь вложенное исключение, зависимости WPF и версию среды .NET.",
+             ("xamlparseexception","system.windows.markup.xamlreader.")),
+    "display": ("Не удалось создать графическое окно",
+                "Запусти диспетчер из своего графического сеанса GNOME. Проверь доступ к дисплею в Flatpak.",
+                ("nodrv_createwindow","cannot open display","could not open display","no driver could be loaded")),
+    "access": ("Отказано в доступе",
+               "Уточни объект ошибки в журнале. Проверь права на папку, узел устройства и его видимость в Flatpak.",
+               ("permission denied","system.unauthorizedaccessexception","access is denied")),
+    "memory": ("Сбой выделения или освобождения памяти",
+               "Сравни с запуском wineboot в отдельном пустом префиксе той же версии Wine.",
+               ("free(): invalid pointer","double free or corruption","malloc(): corrupted")),
+    "crash": ("Необработанное исключение",
+              "Проверь первую ошибку над стеком вызовов. Повтори запуск в копии префикса с тем же загрузчиком.",
+              ("unhandled exception","unhandled page fault","c0000005","необработанное исключение")),
+}
+
+
+def find_causes(text):
+    lower = text.lower()
+    return [k for k,(_,_,terms) in CAUSES.items() if any(t in lower for t in terms)]
+
+
+def loaded_libraries(text):
+    pairs = re.findall(r"\b(mscoree|msvcr100_clr0400|clr|presentationframework|presentationcore|wpfgfx_cor3)"
+                       r"\.dll\b[^\r\n]{0,180}\b(native|builtin)\b",text,re.I)
+    return sorted(set(name.lower()+".dll · "+kind.lower() for name,kind in pairs))
+
+
+def missing_dll(text):
+    # For local display only. Do not copy user-supplied DLL names to the summary.
+    match = re.search(r"import_dll\s+Library\s+[\"']?([\w.+-]{1,120}\.dll)\b",text,re.I)
+    return match[1] if match else ""
+
+
+def library_advice(dll):
+    name = dll.lower()
+    if name in ("mscoree.dll","msvcr100_clr0400.dll","clr.dll"):
+        return "Проверь среду .NET и переопределения DLL в выбранном префиксе. Сравни журнал с настройками EXE."
+    match = re.fullmatch(r"(?:msvcp|msvcr|msvcm|atl|vcomp)(90|100)\.dll",name)
+    if match:
+        version = "2008" if match[1]=="90" else "2010"
+        return f"Проверь компоненты Microsoft Visual C++ {version} для разрядности программы в этом префиксе. Используй установщик производителя."
+    if name=="sdl2.dll":
+        return "Проверь комплектность установки и разрядность SDL2.dll рядом с EXE. Восстанови файлы штатным установщиком."
+    return CAUSES["import"][1]
+
+
+def log_text(data):
+    if data.startswith((b"\xff\xfe",b"\xfe\xff")):
+        return data.decode("utf-16","replace")
+    return data.replace(b"\0",b"").decode("utf-8","replace")
+
+
+class Capture:
+    """Bound RAM and disk use. Retain the start and end, plus error categories from the middle."""
+    def __init__(self):
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+        self.found = set()
+        self.carry = b""
+
+    def feed(self,data):
+        self.total += len(data)
+        self.found.update(find_causes(log_text(self.carry+data)))
+        self.carry = (self.carry+data)[-128:]
+        take = min(len(data),LOG_LIMIT//2-len(self.head))
+        self.head.extend(data[:take])
+        self.tail.extend(data[take:])
+        if len(self.tail)>LOG_LIMIT//2:
+            del self.tail[:-LOG_LIMIT//2]
+
+    def text(self):
+        if self.total<=LOG_LIMIT:
+            return log_text(self.head+self.tail)
+        return log_text(self.head)+"\n\n[Середина журнала пропущена]\n\n"+log_text(self.tail)
+
+
+@dataclass(frozen=True)
+class LaunchRecord:
+    key: str
+    name: str
+    kind: str
+    mode: str
+    when: int
+    duration: int
+    code: int | None
+    facts: str
+    log: str
+    causes: tuple
+
+    @property
+    def status(self):
+        if self.mode=="import":
+            return "Журнал из файла"
+        if self.code is None:
+            return "Выполняется"
+        if self.code < 0:
+            return f"Загрузчик остановлен · сигнал {-self.code}"
+        return f"Код выхода {self.code}"
+
+    @property
+    def outcome(self):
+        if self.mode=="import":
+            return "Загружен журнал"
+        return self.status if self.code is None else self.status+f" · {self.duration/1000:.1f} с"
+
+    @property
+    def heading(self):
+        if self.causes:
+            return CAUSES[self.causes[0]][0]
+        if self.code:
+            return "Загрузчик завершился с ошибкой"
+        if self.mode=="import":
+            return "Знакомых признаков сбоя нет"
+        if self.code is None:
+            return "Загрузчик работает"
+        return "Загрузчик завершился без ошибки"
+
+    def summary(self):
+        # Never include paths, raw environment/output, program names, file names or persisted facts.
+        rows = ["Wine Devices "+VERSION,KINDS[self.kind] if self.mode!="import" else "Импорт журнала",
+                self.outcome]
+        rows.extend(CAUSES[key][0] for key in self.causes)
+        rows.extend(loaded_libraries(self.log))
+        if not self.causes:
+            rows.append("Признаки известных ошибок не обнаружены.")
+        rows.append("Открытие окна и связь с прибором не проверялись.")
+        return "\n".join(rows)
+
+
+def import_record(path):
+    path = Path(path)
+    if not path.is_file():
+        raise Problem("Выбери обычный текстовый журнал Wine.")
+    capture = Capture()
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size>16*1024*1024:
+            capture.feed(f.read(LOG_LIMIT//2))
+            f.seek(-LOG_LIMIT//2,os.SEEK_END)
+            capture.total = size-LOG_LIMIT//2
+        while data:=f.read(65536):
+            capture.feed(data)
+            if capture.total>max(size,16*1024*1024)+65536:
+                raise Problem("Файл продолжает изменяться. Сохрани копию и попробуй снова.")
+    trace = capture.text()
+    if not trace.strip():
+        raise Problem("Журнал пуст. Выбери файл с выводом Wine.")
+    return LaunchRecord(os.urandom(12).hex(),path.name,"wine","import",int(time.time()),0,None,
+                        "",trace,tuple(k for k in CAUSES if k in capture.found))
+
+
+def trace_dir():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home()/".local/state")/APP/"diagnostics"
+
+
+def trace_files(folder):
+    if folder.is_symlink() or not folder.is_dir() or folder.stat().st_uid!=os.getuid():
+        return []
+    return sorted((p for p in folder.iterdir() if re.fullmatch(r"[a-f0-9]{24}\.json",p.name)
+                   and not p.is_symlink() and p.is_file() and p.stat().st_uid==os.getuid()),
+                  key=lambda p:p.stat().st_mtime_ns,reverse=True)
+
+
+def save_trace(folder,record):
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if (folder.is_symlink() or folder.stat().st_uid!=os.getuid() or folder.stat().st_mode & 0o077):
+        raise Problem("Проверь права на каталог диагностики. Нужен личный каталог с режимом 0700.")
+    if record.mode!="trace" or record.code is None or not re.fullmatch("[a-f0-9]{24}",record.key):
+        raise Problem("Нельзя сохранить незавершённый запуск.")
+    new_file(folder/(record.key+".json"),json.dumps(asdict(record),ensure_ascii=False).encode("utf-8","replace"))
+    for path in trace_files(folder)[HISTORY_LIMIT:]:
+        path.unlink(missing_ok=True)
+
+
+def load_traces(folder):
+    records = []
+    try:
+        files = trace_files(folder)
+    except OSError:
+        return []
+    for path in files[:HISTORY_LIMIT]:
+        try:
+            r = LaunchRecord(**json.loads(read_small(path,2*1024*1024)))
+            if (r.mode!="trace" or r.kind not in KINDS or r.key!=path.stem or
+                    not all(isinstance(s,str) for s in (r.name,r.facts,r.log)) or
+                    not all(type(v) is int and abs(v)<10**14 for v in (r.duration,r.code,r.when)) or
+                    not 0<=r.when<32503680000 or not isinstance(r.causes,list) or
+                    len(r.causes)>len(CAUSES) or any(k not in CAUSES for k in r.causes)):
+                continue
+            records.append(replace(r,causes=tuple(r.causes)))
+        except (OSError,ValueError,TypeError,RecursionError):
+            continue
+    return records
+
+
+class Launch:
+    """One user-initiated run. The watcher owns the process and never touches GTK."""
+    def __init__(self,proc,program,kind,inspection,trace,save):
+        self.done = threading.Event()
+        self.save_error = False
+        self.folder = trace_dir() if trace and save else None
+        self.proc = proc
+        self.start = time.monotonic()
+        self.record = LaunchRecord(os.urandom(12).hex(),Path(program).name,kind,
+                        "trace" if trace else "normal",int(time.time()),0,None,
+                        inspection.text() if inspection else "","",())
+        # Keep draining while a diagnostics window is closed. No Wine process is killed on close.
+        threading.Thread(target=self.watch,daemon=False,name="Wine launch monitor").start()
+
+    def watch(self):
+        capture = Capture()
+        stop = None
+        preview = self.start
+        try:
+            with (self.proc.stdout or self.proc.stderr) as stream, selectors.DefaultSelector() as selector:
+                selector.register(stream,selectors.EVENT_READ)
+                while True:
+                    if self.proc.poll() is not None and stop is None:
+                        # Some Wine services keep the inherited stderr open.
+                        stop = time.monotonic()+.2
+                    if stop is not None and time.monotonic()>=stop:
+                        break
+                    if selector.select(.1):
+                        data = os.read(stream.fileno(),65536)
+                        if not data:
+                            break
+                        capture.feed(data)
+                    if self.record.mode=="trace" and time.monotonic()-preview>1:
+                        preview = time.monotonic()
+                        self.record = replace(self.record,log=capture.text(),
+                            causes=tuple(k for k in CAUSES if k in capture.found))
+        except OSError:
+            self.save_error = True
+        code = self.proc.wait()
+        elapsed = round(1000*(time.monotonic()-self.start))
+        self.record = replace(self.record,code=code,duration=elapsed,
+            log=capture.text() if self.record.mode=="trace" else "",
+            causes=tuple(k for k in CAUSES if k in capture.found))
+        if self.folder:
+            try:
+                save_trace(self.folder,self.record)
+            except (OSError,ValueError,Problem):
+                self.save_error = True
+        self.done.set()
+
+
+def start_program(pr, loader, program, *, trace=False, save=False, inspected=None):
     if not prefix_ok(pr.path):
         raise Problem("Укажи существующий префикс.")
-    cwd = str(Path(program).parent) if os.path.isabs(program) else "/"
-    cmd = invocation(pr,loader,program,cwd=cwd)
+    local = os.path.isabs(program)
+    cwd = str(Path(program).parent) if local else "/"
+    if local and inspected is None:
+        inspected = inspect_exe(pr,program)
+    debug = TRACE if trace else "-all,err+all"
+    cmd = invocation(pr,loader,program,cwd=cwd,debug=debug)
     env = Registry(pr.path,loader,pr).env()
-    with tempfile.TemporaryFile() as log:
-        proc = sp.Popen(cmd, cwd="/" if pr.kind=="flatpak" else cwd, env=env, stdin=sp.DEVNULL,
-                        stdout=sp.DEVNULL, stderr=log, start_new_session=True)
-        try:
-            rc = proc.wait(timeout=1.5)
-        except sp.TimeoutExpired:
-            threading.Thread(target=proc.wait,daemon=True).start()
-            return "Команда передана Wine"
-        if rc:
-            log.seek(0)
-            raise Problem(f"Ошибка запуска ({rc}). "+decode_output(log.read(900)))
-    return "Команда выполнена"
+    env["WINEDEBUG"] = debug
+    proc = sp.Popen(cmd,cwd="/" if pr.kind=="flatpak" else cwd,env=env,stdin=sp.DEVNULL,
+                    stdout=sp.PIPE if trace else sp.DEVNULL,stderr=sp.STDOUT if trace else sp.PIPE,
+                    start_new_session=True)
+    return Launch(proc,program,pr.kind,inspected,trace,save)
 
 
 @dataclass(frozen=True)
@@ -1584,6 +2057,8 @@ class SavedProgram:
         for slot,rule in self.bindings.items():
             port_type(slot)
             if not valid_rule(rule):
+                raise ValueError()
+            if "access" in rule and (not slot.endswith(":") or rule["access"]!="rw"):
                 raise ValueError()
 
 
@@ -1632,12 +2107,11 @@ def save_programs(expected, programs):
 
 
 def rule_name(rule):
-    if rule["mode"]=="socket":
-        return rule["path"]
-    if rule["mode"]=="folder":
-        return rule["path"]
-    return " · ".join(filter(None,(rule["vidpid"],rule["serial"],rule["uuid"],
-                                   "инт. "+rule["interface"] if rule["interface"] else ""))) or rule["path"]
+    name = " · ".join(filter(None,(rule["vidpid"],rule["serial"],rule["uuid"],
+                                   "инт. "+rule["interface"] if rule["interface"] else "")))
+    if rule["mode"] in ("socket","folder") or not name:
+        name = rule["path"]
+    return name+(" · нужна запись" if rule.get("access")=="rw" else "")
 
 
 def program_difference(slot,rule,a,devices):
@@ -1651,6 +2125,8 @@ def program_difference(slot,rule,a,devices):
         return STATES["ambiguous"]
     if not matches(rule,a.matched):
         return "Нужен другой прибор или разъём"
+    if rule.get("access")=="rw" and a.matched.rights=="read":
+        return "Том доступен только для чтения. Профилю нужна запись. Проверь монтирование и ошибки диска."
     if a.matched.rights!="rw" and not (a.matched.kind=="drive" and a.matched.rights=="read"):
         return "Нет доступа в Linux. Открой «Права…» в карточке прибора."
     return ""
@@ -1680,7 +2156,7 @@ def program_inventory(manager):
     return devices, history, existing_links(manager.prefix)
 
 
-def check_program(manager, program, launch=False):
+def check_program(manager, program, launch=False, *, trace=False, save=False):
     """Run only for a user action. A successful check never writes a mapping or grants access."""
     program.validate()
     pr = manager.profile
@@ -1692,7 +2168,8 @@ def check_program(manager, program, launch=False):
     exe = Path(program.exe)
     if not exe.is_file() or not os.access(exe,os.R_OK) or resolved(exe)!=exe:
         raise Problem("Выбери заново доступный EXE в установленной программе.")
-    executable = device_numbers(exe)
+    executable = file_stamp(exe)
+    inspected = inspect_exe(pr,exe)
     devices,history,links = program_inventory(manager)
     current = resolve_assignments(devices,history,links)
     for slot,rule in program.bindings.items():
@@ -1703,7 +2180,7 @@ def check_program(manager, program, launch=False):
         target = a.matched.path if slot.startswith("HID ") else a.link
         check_live(a.matched,target)
         try:
-            check_destination(pr,a.matched,target)
+            check_destination(pr,a.matched,target,rule.get("access")=="rw")
         except Problem as exc:
             raise Problem(f"{slot} · {exc}") from exc
     # Validate that the selected runner and the saved EXE are visible before invoking reg.exe.
@@ -1726,10 +2203,20 @@ def check_program(manager, program, launch=False):
             raise Problem(slot+" · Прибор или назначение изменилось. Повтори проверку.")
         target = a.matched.path if slot.startswith("HID ") else a.link
         check_live(a.matched,target)
-    if device_numbers(exe)!=executable:
+        if rule.get("access")=="rw":
+            if not os.access(target,os.W_OK) or os.statvfs(target).f_flag & os.ST_RDONLY:
+                raise Problem(slot+" · Диск недоступен для записи. Операция остановлена.")
+            if pr.kind=="flatpak":
+                check_destination(pr,a.matched,target,True)
+    if file_stamp(exe)!=executable:
         raise Problem("EXE изменился. Проверь путь перед запуском.")
-    result = start_program(pr,manager.reg.loader,str(exe)) if launch else "Настройки проверены"
+    result = start_program(pr,manager.reg.loader,str(exe),trace=trace,save=save,inspected=inspected) if launch else inspected
     return result,values
+
+
+def file_stamp(path):
+    st = os.stat(path)
+    return st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 
 def clean(s):
@@ -1829,6 +2316,10 @@ class Controller:
         self.checked_at = 0
         self.programs = {}
         self.program_error = ""
+        self.traces = trace_dir()
+        self.records = {r.key:r for r in reversed(load_traces(self.traces))}
+        self.sessions = {}
+        self.run_timer = 0
         self.recent = {}
         self.interfaces = {}
         self.event_timer = 0
@@ -1874,6 +2365,7 @@ class Controller:
         top.set_title_widget(Adw.WindowTitle(title="Устройства Wine"))
         top.pack_start(button("Обновить",self.refresh,"view-refresh-symbolic"))
         top.pack_start(button("Профили программ",self.show_programs,"view-grid-symbolic"))
+        top.pack_start(button("Журнал запусков",self.show_runs,SYMBOLS["runs"]))
         top.pack_end(self.menu())
         left.add_top_bar(top)
         self.switcher = Gtk.Button()
@@ -1926,6 +2418,8 @@ class Controller:
             return True
         self.dead = True
         GLib.source_remove(self.timer)
+        if self.run_timer:
+            GLib.source_remove(self.run_timer)
         if self.event_timer:
             GLib.source_remove(self.event_timer)
         if self.udev_watch:
@@ -2043,11 +2537,13 @@ class Controller:
                  ("Справка",self.help), ("Найти устройство",self.focus_search),
                  ("Профили программ",self.show_programs), ("Создать профиль программы",self.add_program),
                  ("Недавно подключённые",lambda:self.category.set_selected(7)),
-                 ("Сверить порты с реестром Wine",lambda:self.verify_slot("COM"))]
+                 ("Сверить порты с реестром Wine",lambda:self.verify_slot("COM")),
+                 ("Диагностика EXE…",self.trace_exe),("Журнал запусков",self.show_runs),
+                 ("Разобрать журнал Wine…",self.open_log)]
         if Path(__file__).parent != Path("/usr/bin"):
             items.append(("Установить ярлык",lambda:self.report("Ярлык установлен",str(install()))))
         shortcuts = {0:"<Control>b",1:"<Control>n",3:"<Control>o",9:"F5",10:"F1",11:"<Control>f",
-                     12:"<Control>p",13:"<Control><Shift>p"}
+                     12:"<Control>p",13:"<Control><Shift>p",16:"<Control>d",17:"<Control>j"}
         for i,(name,fn) in enumerate(items):
             action = Gio.SimpleAction.new("cmd"+str(i),None)
             def activate(*_, cb=fn):
@@ -2334,12 +2830,20 @@ class Controller:
         self.work("Обновление…",read,loaded,silent)
 
     def counter(self):
+        if self.mode=="runs":
+            self.count.set_text(f"В журнале  {self.nshown}   ·   Выполняется  {len(self.sessions)}")
+            return
         self.count.set_text(f"В списке  {self.nshown}   ·   Назначений  {len(self.assignments)}")
 
     def filter_change(self,*_):
         self.mode = FILTERS[self.category.get_selected()][0]
+        self.search.set_property("placeholder-text",{"runs":"Программа, ошибка или код выхода",
+                "programs":"Имя программы, EXE или порт"}.get(self.mode,"Путь, VID:PID или серийный номер"))
         self.add_button.set_icon_name("list-add-symbolic" if self.mode=="programs" else "folder-new-symbolic")
         self.add_button.set_tooltip_text("Создать профиль" if self.mode=="programs" else "Добавить папку")
+        if self.mode=="runs":
+            self.add_button.set_icon_name("document-open-symbolic")
+            self.add_button.set_tooltip_text("Разобрать журнал Wine")
         self.populate()
 
     def toggle_system(self):
@@ -2377,7 +2881,14 @@ class Controller:
             self.nshown += 1
             if key == pick:
                 self.rows.select_row(row)
-        if self.mode == "programs":
+        if self.mode=="runs":
+            for record in reversed(self.records.values()):
+                terms = " ".join((record.name,record.outcome,record.heading,record.summary())).casefold()
+                if all(t in terms for t in wanted):
+                    stamp = time.strftime("%d.%m  %H:%M",time.localtime(record.when))
+                    add(record.key,record.name,stamp+"  ·  "+record.status,record.heading,
+                        "runs",record,bool(record.causes or record.code))
+        elif self.mode == "programs":
             for name,p in sorted(self.programs.items(),key=lambda kv:natural(kv[0])):
                 terms = " ".join((name,p.prefix,p.exe,*p.bindings)).casefold()
                 if all(t in terms for t in wanted):
@@ -2426,7 +2937,7 @@ class Controller:
                         status = f"Интерфейсов  {len(group)}" + (f"  ·  С ограничениями  {missing}" if missing else "")
                     add(key,group[0].title,overview,status,group[0].kind,tuple(group),bool(alerts or missing),slots)
         empty = label("Нет совпадений" if wanted else
-             {"links":"Назначений пока нет","programs":"Нет профилей","recent":"Нет новых подключений"}.get(
+             {"links":"Назначений пока нет","programs":"Нет профилей","recent":"Нет новых подключений","runs":"Нет запусков"}.get(
                  self.mode,"Нет устройств"),"dim-label",True)
         empty.set_xalign(.5)
         self.rows.set_placeholder(empty)
@@ -2442,14 +2953,23 @@ class Controller:
         value = row.obj if row else None
         if row:
             self.chosen[self.mode] = row.key
-        self.heading.set_title({"links":"Назначение","programs":"Профиль программы"}.get(self.mode,"Свойства"))
-        self.heading.set_subtitle(clean(self.profile.title))
+        self.heading.set_title({"links":"Назначение","programs":"Профиль программы","runs":"Диагностика запуска"}.get(self.mode,"Свойства"))
+        self.heading.set_subtitle("Все префиксы" if self.mode=="runs" else clean(self.profile.title))
         page = box(gap=18,pad=20)
-        if self.warning and (value is not None or prefix_ok(self.profile.path)):
+        if self.mode!="runs" and self.warning and (value is not None or prefix_ok(self.profile.path)):
             page.append(label(self.warning,"warning",True))
             page.append(button("Выбрать префикс",self.pick_prefix))
         if value is None:
-            if self.mode=="programs" and not self.search.get_text().strip():
+            if self.mode=="runs":
+                searching = self.search.get_text().strip()
+                status = Adw.StatusPage(title="Нет совпадений" if searching else "Журнал запусков",
+                    description="Проверь запрос." if searching else
+                        "Запусти программу с диагностикой или открой существующий журнал Wine.",
+                    icon_name=SYMBOLS["runs"])
+                buttons = button("Сбросить поиск",lambda:self.search.set_text("")) if searching else box(
+                    button("Диагностика EXE…",self.trace_exe,style="suggested-action"),
+                    button("Разобрать журнал Wine…",self.open_log))
+            elif self.mode=="programs" and not self.search.get_text().strip():
                 status = Adw.StatusPage(title="Профили программ",
                     description=self.program_error or "Сохрани EXE и нужные назначения для выбранного префикса.",
                     icon_name=SYMBOLS["programs"])
@@ -2499,6 +3019,8 @@ class Controller:
             selector.connect("notify::selected",switch)
             self.group(page,"Интерфейсы USB · "+value[0].parent).add(selector)
             self.device_details(page,value[index])
+        elif isinstance(value,LaunchRecord):
+            self.run_details(page,value)
         elif isinstance(value,SavedProgram):
             self.program_details(page,value)
         else:
@@ -2625,8 +3147,195 @@ class Controller:
     def add_item(self):
         if self.mode=="programs":
             self.add_program()
+        elif self.mode=="runs":
+            self.open_log()
         else:
             self.pick_folder()
+
+    def show_runs(self,key=None):
+        if key and key in self.records:
+            self.chosen["runs"] = key
+        self.search.set_text("")
+        self.category.set_selected(8)
+        self.populate()
+        self.split.set_show_content(bool(key))
+
+    def remember_record(self,record):
+        self.records[record.key] = record
+        finished = [key for key in self.records if key not in self.sessions]
+        for key in finished[:-HISTORY_LIMIT]:
+            del self.records[key]
+
+    def show_launch_result(self,result):
+        if isinstance(result,Inspection):
+            return self.show_inspection(result)
+        if not isinstance(result,Launch):
+            return self.note(str(result))
+        record = result.record
+        self.sessions[record.key] = result
+        self.remember_record(record)
+        if not self.run_timer:
+            self.run_timer = GLib.timeout_add(450,self.collect_runs)
+        if record.mode=="trace":
+            self.show_runs(record.key)
+        else:
+            self.note("Команда передана Wine. Результат появится в журнале запусков.")
+
+    def collect_runs(self):
+        if self.dead:
+            return False
+        if self.modal or self.busy:
+            return True
+        changed = False
+        for key,session in list(self.sessions.items()):
+            if session.done.is_set():
+                del self.sessions[key]
+                record = session.record
+                self.remember_record(record)
+                changed = True
+                if session.save_error:
+                    self.note("Не удалось полностью записать журнал. Проверь доступ к личному каталогу.")
+                viewing = self.mode=="runs" and self.chosen.get("runs")==key
+                if not viewing and (record.mode=="trace" or record.code or record.causes):
+                    title = record.name+" · "+record.heading
+                    toast = Adw.Toast.new(GLib.markup_escape_text(clean(title)))
+                    toast.set_button_label("Открыть")
+                    toast.connect("button-clicked",lambda *_,k=key:self.show_runs(k))
+                    self.overlay.add_toast(toast)
+        if changed and self.mode=="runs":
+            self.populate()
+        if not self.sessions:
+            self.run_timer = 0
+            return False
+        return True
+
+    def trace_exe(self):
+        self.choose("Выбери EXE для диагностики",self.profile.path/"drive_c",False,self.trace_prompt)
+
+    def trace_prompt(self,path,program=None):
+        m = self.manager
+        exe = resolved(path)
+        if not exe.is_file() or exe.suffix.casefold()!=".exe":
+            return self.error("Выбери доступный файл с расширением .exe.")
+        def read():
+            m.check()
+            stamp = file_stamp(exe)
+            return inspect_exe(m.profile,exe),stamp
+        def ready(pair):
+            info,stamp = pair
+            self.show_inspection(info,exe,program,m,stamp)
+        self.work("Проверка EXE…",read,ready)
+
+    def show_inspection(self,info,exe=None,program=None,manager=None,stamp=None):
+        text = label(info.text(),wrap=True)
+        text.set_selectable(True)
+        area = scroll(text)
+        area.set_propagate_natural_height(True)
+        area.set_min_content_width(270)
+        area.set_max_content_height(215 if exe else 300)
+        if not exe:
+            return self.dialog("Проверка завершена","Проверены настройки профиля. EXE не запускался.",child=area)
+        save = Adw.SwitchRow(title="Сохранить журнал")
+        save.set_subtitle("До 10 записей на компьютере. Подробный вывод может содержать личные данные.")
+        group = Adw.PreferencesGroup()
+        group.add(save)
+        def run():
+            if self.manager is not manager:
+                return self.error("Префикс изменился. Повтори проверку.")
+            keep = save.get_active()
+            if program:
+                return self.run_program(program,True,True,keep,stamp)
+            def launch():
+                manager.check()
+                if file_stamp(exe)!=stamp:
+                    raise Problem("EXE изменился со времени проверки. Выбери его заново.")
+                return start_program(manager.profile,manager.reg.loader,str(exe),trace=True,save=keep)
+            self.work("Запуск с диагностикой…",launch,self.show_launch_result)
+        caption = "Перед запуском будут проверены назначения профиля." if program else "Запуск без проверок приборов из профиля."
+        body = display_path(exe)+"\n"+display_path(manager.prefix)
+        actions = [("Запустить",run,False)]
+        self.dialog("Диагностика запуска",body,actions,box(area,group,label(caption,"dim-label",True),gap=12))
+
+    def open_log(self):
+        def read(path):
+            def loaded(record):
+                self.remember_record(record)
+                self.show_runs(record.key)
+            self.work("Разбор журнала…",lambda:import_record(Path(path)),loaded)
+        self.choose("Открыть текстовый журнал Wine",Path.home(),False,read)
+
+    def run_details(self,page,r):
+        in_progress = r.key in self.sessions
+        issue = bool(r.causes or r.code)
+        icon = "dialog-warning-symbolic" if issue else "system-run-symbolic" if in_progress else "dialog-information-symbolic"
+        mark = Gtk.Image.new_from_icon_name(icon)
+        mark.set_pixel_size(32)
+        mark.add_css_class("warning" if issue else "accent")
+        time_text = time.strftime("%d.%m.%Y  ·  %H:%M:%S",time.localtime(r.when))
+        origin = "Из файла" if r.mode=="import" else KINDS[r.kind]
+        page.append(box(mark,box(label(r.name,"title-2",True),
+            label(origin+"  ·  "+time_text,"dim-label",True),gap=2),horizontal=True,gap=14))
+        group = self.group(page,"Результат")
+        self.info(group,r.heading,r.outcome)
+        if r.causes:
+            missing = missing_dll(r.log)
+            for key in r.causes[:3]:
+                name,advice,_ = CAUSES[key]
+                title = "Возможная причина · "+name
+                if key=="import" and missing:
+                    title = "Библиотека · "+missing
+                    advice = library_advice(missing)
+                elif name==r.heading:
+                    title = "Что проверить"
+                self.info(group,title,advice)
+        elif in_progress:
+            self.info(group,"Ожидание завершения","Можно продолжать работу. Код выхода появится автоматически.")
+        elif r.code:
+            self.info(group,"Причина не определена","Проверь подробный вывод." if r.log else
+                      "Повтори запуск с диагностикой для получения подробного вывода.")
+        else:
+            self.info(group,"Что проверено","В доступном выводе нет знакомых признаков сбоя. Проверь окно программы и подключение к прибору.")
+        libs = loaded_libraries(r.log)
+        if libs:
+            self.info(group,"Загрузка библиотек","\n".join(libs))
+        if r.facts:
+            details = Adw.ExpanderRow(title="Проверка EXE и .NET")
+            details.add_row(pref("Сведения перед запуском",r.facts))
+            group.add(details)
+        if in_progress:
+            def snapshot():
+                if r.key in self.sessions:
+                    self.remember_record(self.sessions[r.key].record)
+                    self.populate()
+            page.append(button("Обновить результат",snapshot))
+        if r.log:
+            page.append(button("Показать журнал…",lambda:self.trace_view(r.log)))
+        if not in_progress:
+            page.append(button("Сводка для отправки…",lambda:self.report("Сводка запуска",r.summary()),
+                               style="suggested-action"))
+            saved = (self.traces/(r.key+".json")).is_file()
+            if saved:
+                page.append(label("Подробный журнал сохранён только на этом компьютере.","dim-label",True))
+            elif r.mode!="normal":
+                page.append(label("В памяти хранятся 10 последних результатов до закрытия диспетчера.","dim-label",True))
+            def forget():
+                file = self.traces/(r.key+".json")
+                if file in trace_files(self.traces):
+                    file.unlink(missing_ok=True)
+                self.records.pop(r.key,None)
+                self.populate()
+            note = "Локальная копия журнала будет удалена." if saved else "Исходные файлы останутся на месте."
+            page.append(button("Удалить запись…",lambda:self.dialog("Удалить запись?",note,[("Удалить",forget,True)])))
+
+    def trace_view(self,raw):
+        text = Gtk.TextView(editable=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        text.get_buffer().set_text(clean(raw))
+        area = scroll(text)
+        area.set_min_content_width(280)
+        area.set_min_content_height(290)
+        self.dialog("Подробный журнал","Проверь личные данные перед копированием. У длинного вывода оставлены начало и конец.",
+                    child=area)
+
 
     def show_programs(self):
         self.search.set_text("")
@@ -2649,10 +3358,13 @@ class Controller:
         fields.append(label("Проверять перед запуском","heading"))
         group = Adw.PreferencesGroup()
         rows = {}
+        write_checks = {}
         previous_rules = old.bindings if old else {}
         for slot in sorted(set(previous_rules) | set(self.assignments),key=natural):
             a = self.assignments.get(slot)
             saved = previous_rules.get(slot)
+            if saved:
+                saved = {k:v for k,v in saved.items() if k!="access"}
             live = a.item["rule"] if a and a.item and a.active else None
             if not saved and not live:
                 continue
@@ -2669,9 +3381,19 @@ class Controller:
                 row.set_active(bool(saved))
                 rows[slot] = lambda r=row,v=saved or live:v if r.get_active() else None
             group.add(row)
+            if slot.endswith(":"):
+                switch = Adw.SwitchRow(title="Нужна запись на "+slot)
+                switch.set_subtitle("Проверить права без создания файлов")
+                switch.set_active(previous_rules.get(slot,{}).get("access")=="rw")
+                def enable(*_,s=switch,choice=rows[slot]):
+                    s.set_sensitive(bool(choice()))
+                row.connect("notify::active" if isinstance(row,Adw.SwitchRow) else "notify::selected",enable)
+                enable()
+                write_checks[slot] = switch
+                group.add(switch)
         if rows:
             area = scroll(group)
-            area.set_min_content_height(min(200,len(rows)*78))
+            area.set_min_content_height(min(215,(len(rows)+len(write_checks))*78))
             fields.append(area)
         else:
             fields.append(label("Подтверждённых назначений пока нет.","dim-label",True))
@@ -2683,6 +3405,9 @@ class Controller:
                 raise Problem("Задай уникальное имя профиля.")
             pr = self.profile
             rules = {s:rule for s,choice in rows.items() if (rule:=choice())}
+            for slot,switch in write_checks.items():
+                if switch.get_active() and slot in rules:
+                    rules[slot] = dict(rules[slot],access="rw")
             program = SavedProgram(title,str(pr.path),pr.kind,pr.runner,
                                    self.loader if pr.kind=="wine" else "",str(exe),rules)
             def persist():
@@ -2739,6 +3464,7 @@ class Controller:
                 page.append(label("В профиле нет обязательных приборов.","dim-label",True))
             page.append(label("Проверка не меняет назначения и права. Любая смена порта в этом префиксе касается всех его программ.","dim-label",True))
             page.append(button("Проверить и запустить",lambda:self.run_program(p,True),style="suggested-action"))
+            page.append(button("Запустить с диагностикой…",lambda:self.trace_prompt(p.exe,p)))
             page.append(button("Только проверить",lambda:self.run_program(p,False)))
             page.append(button("Изменить профиль…",lambda:self.program_form(p.exe,p)))
             page.append(button("Выбрать другой EXE…",lambda:self.choose("Выбери EXE",self.profile.path/"drive_c",
@@ -2751,7 +3477,7 @@ class Controller:
         page.append(button("Удалить профиль…",lambda:self.dialog("Удалить профиль «"+p.name+"»?",
                           "Назначения, EXE и префикс сохранятся.",[("Удалить",remove,True)])))
 
-    def run_program(self,program,launch):
+    def run_program(self,program,launch,trace=False,save=False,expected=None):
         m = self.manager
         self.registry.clear()
         self.populate()
@@ -2759,10 +3485,12 @@ class Controller:
             if load_programs().get(program.name)!=program:
                 raise Problem("Профиль уже изменился. Обнови список.")
             with m.lock():
-                return check_program(m,program,launch)
+                if expected and file_stamp(program.exe)!=expected:
+                    raise Problem("EXE изменился со времени проверки. Обнови профиль.")
+                return check_program(m,program,launch,trace=trace,save=save)
         def done(pair):
-            message,values = pair
-            self.refresh(values=values,after=lambda:self.note(message))
+            result,values = pair
+            self.refresh(values=values,after=lambda:self.show_launch_result(result))
         self.work("Проверка профиля…",verify,done)
 
     def show_slot(self,slot):
@@ -2989,7 +3717,7 @@ class Controller:
 
     def launch(self,program):
         pr, loader = self.profile, self.loader
-        self.work("Запуск…",lambda:start_program(pr,loader,program),self.note)
+        self.work("Запуск…",lambda:start_program(pr,loader,program),self.show_launch_result)
 
     def standard(self):
         path = Path.home()/".wine"
@@ -3014,6 +3742,8 @@ class Controller:
 
     def help(self):
         self.report(TITLE+"  "+VERSION,
+            "Ctrl+D — диагностика EXE. Ctrl+J — журнал запусков. В профиле кнопка «Запустить с диагностикой…» также проверит приборы. "
+            "Полный журнал может содержать пути, имена и адреса. Перед отправкой используй сводку.\n\n"
             "Выбери префикс или бутылку над строкой поиска. Для нестандартного каталога используй «Обзор». "
             "Проверь имя и полный путь. Используй только доверенные префиксы и раннеры.\n\n"
             "Права Linux и разрешения Flatpak проверяются отдельно. Не давай доступ ко всему домашнему каталогу. "

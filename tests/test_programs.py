@@ -22,7 +22,7 @@ class Programs(unittest.TestCase):
         self.addCleanup(scan.stop)
         self.h = self.fx.bind(d=self.d)
         exe = self.fx.prefix/"drive_c/ITC.EVAC.exe"
-        exe.write_bytes(b"test")
+        test_devices.write_pe(exe,cor=1)
         self.program = w.SavedProgram("Рабочий",str(self.fx.prefix),"wine","",str(self.fx.wine),
                                       str(exe),{"COM3":self.h["rule"]})
 
@@ -35,7 +35,8 @@ class Programs(unittest.TestCase):
             self.assertEqual(checked["COM3"],self.d.path)
             launch.assert_not_called()
             self.assertEqual(w.check_program(m,self.program,True)[0],"started")
-            launch.assert_called_once_with(m.profile,str(self.fx.wine),self.program.exe)
+            launch.assert_called_once_with(m.profile,str(self.fx.wine),self.program.exe,
+                                           trace=False,save=False,inspected=result)
             write.assert_not_called()
             grant.assert_not_called()
         self.assertEqual(m.state.read_bytes(),before)

@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from test_devices import STUB, w
+from test_devices import STUB, w, write_pe
 
 
 def widgets(parent):
@@ -48,7 +48,7 @@ class Window(unittest.TestCase):
         wine = home/"wine"
         wine.write_text(STUB)
         wine.chmod(0o700)
-        env = patch.dict(os.environ, HOME=str(home), WINEPREFIX=str(self.prefix),
+        env = patch.dict(os.environ, HOME=str(home), WINEPREFIX=str(self.prefix), XDG_STATE_HOME=str(home/".local/state"),
                          XDG_CONFIG_HOME=str(home/".config"), XDG_DATA_HOME=str(home/".local/share"))
         env.start()
         self.addCleanup(env.stop)
@@ -285,7 +285,7 @@ class Window(unittest.TestCase):
         self.click("Назначить порт")
         self.confirm("Применить")
         exe = self.prefix/"drive_c/ITC.EVAC.exe"
-        exe.write_bytes(b"test")
+        write_pe(exe,cor=1)
         ui.program_form(exe)
         dialog = ui.win.get_visible_dialog()
         row = next(c for c in widgets(dialog) if isinstance(c,w.Adw.SwitchRow))
@@ -296,7 +296,8 @@ class Window(unittest.TestCase):
         self.assertEqual(ui.mode,"programs")
         with patch.object(w,"start_program",return_value="test") as start:
             self.click("Только проверить")
-            self.until(lambda: not ui.busy)
+            self.until(lambda: not ui.busy and ui.modal)
+            self.confirm("Закрыть")
             start.assert_not_called()
             self.click("Проверить и запустить")
             self.until(lambda: not ui.busy)
@@ -307,10 +308,86 @@ class Window(unittest.TestCase):
         self.assertTrue(exe.exists())
         self.assertIn("COM1",ui.history)
 
+    def test_diagnostics_delayed_failure_and_history(self):
+        ui = self.ui
+        exe = write_pe(self.prefix/"drive_c/Тест.exe",cor=1)
+        Path(ui.loader).write_text(
+            "#!/usr/bin/python3\nimport os,sys,time\n"
+            "assert 'trace+loaddll' in os.environ['WINEDEBUG']\n"
+            "time.sleep(2)\n"
+            "print('err:module:import_dll Library Missing.dll from /home/private/SECRET not found',file=sys.stderr)\n"
+            "sys.exit(51)\n")
+        ui.program_form(exe)
+        self.confirm("Сохранить")
+        self.click("Запустить с диагностикой…")
+        self.until(lambda: ui.modal and not ui.busy)
+        save = next(c for c in widgets(ui.win.get_visible_dialog()) if isinstance(c,w.Adw.SwitchRow))
+        self.assertFalse(save.get_active())
+        save.set_active(True)
+        self.confirm("Запустить")
+        self.until(lambda: ui.mode=="runs" and bool(ui.sessions))
+        self.assertFalse(ui.busy)
+        self.until(lambda: not ui.sessions)
+        record=ui.rows.get_selected_row().obj
+        self.assertEqual(record.code,51)
+        self.assertIn("import",record.causes)
+        self.assertEqual(w.load_traces(ui.traces),[record])
+        self.click("Сводка для отправки…")
+        dia=ui.win.get_visible_dialog()
+        summary=" ".join(x.get_text() for x in widgets(dia) if isinstance(x,w.Gtk.Label))
+        self.assertIn("Код выхода 51",summary)
+        self.assertNotIn("SECRET",summary)
+        self.confirm("Отмена")
+        self.click("Показать журнал…")
+        self.confirm("Закрыть")
+        self.click("Удалить запись…")
+        self.confirm("Удалить")
+        self.assertFalse(ui.records)
+        self.assertFalse(w.load_traces(ui.traces))
+        self.assertTrue(exe.exists())
+
+    def test_cancel_trace_and_open_existing(self):
+        ui = self.ui
+        exe=write_pe(self.prefix/"drive_c/Demo.exe")
+        with patch.object(w,"start_program") as launch:
+            ui.trace_prompt(exe)
+            self.confirm("Отмена")
+            self.assertFalse(ui.records)
+            log=self.prefix/"sample.log"
+            log.write_text("System.Windows.Markup.XamlParseException")
+            with patch.object(ui,"choose",side_effect=lambda *args:args[-1](str(log))):
+                ui.open_log()
+            self.until(lambda: not ui.busy and ui.mode=="runs")
+            self.assertIn("xaml",ui.rows.get_selected_row().obj.causes)
+            launch.assert_not_called()
+            self.assertFalse(ui.traces.exists())
+
+    def test_drive_write_mode_in_profile(self):
+        ui = self.ui
+        exe=write_pe(self.prefix/"drive_c/Tool.exe")
+        folder=self.prefix.parent/"volume"
+        folder.mkdir()
+        with patch.object(ui,"choose",side_effect=lambda *args:args[-1](str(folder))):
+            ui.pick_folder()
+        self.until(lambda: not ui.busy)
+        self.click("Назначить диск")
+        self.confirm("Применить")
+        ui.program_form(exe)
+        switches=[c for c in widgets(ui.win.get_visible_dialog()) if isinstance(c,w.Adw.SwitchRow)]
+        self.assertEqual(len(switches),2)
+        self.assertFalse(switches[1].get_sensitive())
+        switches[0].set_active(True)
+        self.assertTrue(switches[1].get_sensitive())
+        switches[1].set_active(True)
+        self.confirm("Сохранить")
+        self.assertEqual(w.load_programs()["Tool"].bindings["D:"]["access"],"rw")
+        self.assertNotIn("access",ui.history["D:"]["rule"])
+        self.assertFalse(list(folder.iterdir()))
+
     def test_edit_offline_program_keeps_required_device(self):
         ui = self.ui
         exe = self.prefix/"drive_c/Tool.exe"
-        exe.write_bytes(b"test")
+        write_pe(exe)
         d = w.replace(self.devices[0],serial="S100",vidpid="4321:ABCD")
         p = w.SavedProgram("Профиль",str(self.prefix),"wine","",ui.loader,
                            str(exe),{"COM3":w.match_rule(d,d.path)})

@@ -1,4 +1,5 @@
 import importlib.util
+import struct
 import os, pty, sys, tempfile, unittest, json, stat, tty
 from pathlib import Path
 from unittest.mock import patch
@@ -8,6 +9,27 @@ spec=importlib.util.spec_from_file_location('devices',ROOT/'wine-devices-gnome.p
 w=importlib.util.module_from_spec(spec)
 sys.modules[spec.name]=w
 spec.loader.exec_module(w)
+
+
+def write_pe(path,x64=False,dll=False,cor=None):
+    """Synthetic PE headers. Tests never execute the fixture."""
+    data=bytearray(1024)
+    data[:2]=b'MZ'
+    struct.pack_into('<I',data,60,128)
+    data[128:132]=b'PE\0\0'
+    opt=152
+    size=240 if x64 else 224
+    struct.pack_into('<HH12xHH',data,132,0x8664 if x64 else 0x14c,1,size,0x2002 if dll else 2)
+    struct.pack_into('<H',data,opt,0x20b if x64 else 0x10b)
+    directory=112 if x64 else 96
+    struct.pack_into('<I',data,opt+directory-4,16)
+    struct.pack_into('<III',data,opt+size+12,0x2000,512,512)
+    if cor is not None:
+        struct.pack_into('<II',data,opt+directory+14*8,0x2000,72)
+        struct.pack_into('<I12xI',data,512,72,cor)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_bytes(data)
+    return path
 
 # Executable test double. No Wine is installed on the CI machine.
 STUB=r'''#!/usr/bin/python3
