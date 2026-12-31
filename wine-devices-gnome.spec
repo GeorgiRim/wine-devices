@@ -1,7 +1,7 @@
 %global appid io.github.GeorgiRim.WineDevices
 Name:           wine-devices-gnome
-Version:        2.0.1
-Release:        1%{?dist}
+Version:        2.3.0
+Release:        0.1.beta1%{?dist}
 Summary:        Device manager for Wine and Bottles on GNOME
 License:        LicenseRef-Unspecified
 BuildArch:      noarch
@@ -13,6 +13,7 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  python3 >= 3.10
 Requires:       python3 >= 3.10
 Requires:       python3-gobject
+Requires:       python3-pyudev
 Requires:       gtk4 >= 4.10
 Requires:       libadwaita >= 1.5
 Requires:       acl

@@ -114,6 +114,24 @@ class Permissions(unittest.TestCase):
             self.assertEqual(argv[7:],["remember","hid","/dev/hidraw0","10","20","30","ffff:00fa","DEMO","1"])
             self.assertNotIn("shell",run.call_args.kwargs)
 
+    def test_duplicate_serial_does_not_prompt(self):
+        first=w.replace(self.device,discovered=True)
+        second=w.replace(first,path="/dev/hidraw1")
+        with patch.object(w,"device_numbers",return_value=first.identity), \
+             patch.object(w,"scan",return_value=[first,second]),patch.object(w.sp,"run") as proc:
+            for action in ("once","remember"):
+                with self.assertRaisesRegex(w.Problem,"Несколько совпадений"):
+                    w.permissions(first,action)
+            proc.assert_not_called()
+
+    def test_cancel_polkit(self):
+        with patch.object(w,"device_numbers",return_value=self.device.identity), \
+             patch.object(Path,"is_file",return_value=True), \
+             patch.object(w.sp,"run",return_value=SimpleNamespace(returncode=126)) as run:
+            with self.assertRaisesRegex(w.Problem,"отменён"):
+                w.permissions(self.device,"once")
+            run.assert_called_once()
+
     def test_swapped_device(self):
         with patch.object(w,"device_numbers",return_value=(10,21,30)),patch.object(w.sp,"run") as proc:
             with self.assertRaises(w.Problem):w.permissions(self.device,"once")

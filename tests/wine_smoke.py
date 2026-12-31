@@ -15,11 +15,11 @@ def main():
         raise SystemExit("Запусти проверку в графическом сеансе.")
     with tempfile.TemporaryDirectory(prefix="wine-devices-check-") as home:
         prefix=Path(home)/"pfx"
-        manager=w.Manager(prefix,loader)
-        env=manager.reg.env()
+        env=w.Registry(prefix,loader).env()
         a,b=pty.openpty()
         try:
             sp.run([loader,"wineboot.exe","--init"],env=env,cwd="/",timeout=240,check=True)
+            manager=w.Manager(prefix,loader)
             print("Wine создал временный префикс.")
             paths=[("COM73",w.Device("com","PTY",os.ttyname(b)).checked()),
                    ("HID FFFF:0001",w.Device("hid","Тестовый VID/PID",os.ttyname(b),"FFFF:0001").checked())]

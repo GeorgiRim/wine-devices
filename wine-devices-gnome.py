@@ -21,9 +21,11 @@ import subprocess as sp
 import sys
 import tempfile
 import threading
+import time
 
 TITLE = "Диспетчер устройств Wine"
-VERSION = "2.0.1"
+VERSION = "2.3.0-beta.1"
+SESSION = os.urandom(12).hex()
 APP = "wine-devices-gnome"
 APP_ID = "io.github.GeorgiRim.WineDevices"
 DEV, SYS = Path("/dev"), Path("/sys")
@@ -106,9 +108,18 @@ class Device:
     rights: str = ""
     identity: tuple = ()
     hidden: bool = False
+    interface: str = ""
+    volume_uuid: str = ""
+    mounted: bool = False
+    parent: str = ""
+    discovered: bool = False
     @property
     def key(self):
-        return self.kind + "|" + self.path + "|" + self.vidpid + "|" + self.serial
+        return "|".join((self.kind,self.path,self.vidpid,self.serial,self.interface,self.volume_uuid))
+
+    @property
+    def connection(self):
+        return (self.key,self.identity,self.parent)
 
     @property
     def paths(self):
@@ -195,6 +206,35 @@ def folder_device(path):
     return Device("drive", path.name, str(path)).checked()
 
 
+def volume_device(path, src, fs):
+    """Look up metadata without opening the block device or issuing probes."""
+    block = resolved(src) if src.startswith("/dev/") else None
+    meta = {}
+    parent = None
+    if block:
+        node = resolved(SYS/"class/block"/block.name)
+        parent = usb_parent(node)
+        number = read_text(node/"dev")
+        if re.fullmatch(r"\d+:\d+", number):
+            try:
+                data = (Path("/run/udev/data")/("b"+number)).read_text(errors="replace")
+                meta = dict(row[2:].split("=",1) for row in data.splitlines()
+                            if row.startswith("E:") and "=" in row)
+            except OSError:
+                pass
+        if not meta.get("ID_FS_UUID"):
+            for entry in entries(DEV/"disk/by-uuid"):
+                if resolved(entry) == block:
+                    meta["ID_FS_UUID"] = entry.name
+                    break
+    props = usb_info(parent)
+    if not props.get("serial"):
+        props["serial"] = meta.get("ID_SERIAL_SHORT", "")
+    return Device("drive", Path(path).name, path, driver=fs, mounted=True,
+                  location=props.pop("location",src), parent=parent.name if parent else "",
+                  volume_uuid=meta.get("ID_FS_UUID",""), discovered=True, **props).checked()
+
+
 def scan():
     devices, used, alias = [], set(), {}
     for typ in ("by-id","by-path"):
@@ -232,7 +272,10 @@ def scan():
         if not props.get("serial"):
             aliases.sort(key=lambda s: "/by-id/" in s)
         title = product or (name if not driver else f"{driver} · {name}")
+        interface = next((read_text(p/"bInterfaceNumber") for p in (parent,*parent.parents)
+                          if (p/"bInterfaceNumber").is_file()), "") if usb else ""
         devices.append(Device(kind, title, str(node), driver=driver, aliases=tuple(aliases),
+                              interface=interface, parent=usb.name if usb else "", discovered=True,
                               hidden=name.startswith("ttyS") and not usb, **props).checked())
     for name in entries(SYS/"bus"/"usb"/"devices"):
         if ":" in name.name or name.name.startswith("usb"):
@@ -248,10 +291,10 @@ def scan():
         drivers = {resolved(p/"driver").name for p in entries(usb)
                    if ":" in p.name and (p/"driver").is_symlink()}
         title = read_text(usb/"product") or props["vendor"] or "USB " + props["vidpid"]
-        devices.append(Device("usb",title,str(node),driver=", ".join(sorted(drivers)),
+        devices.append(Device("usb",title,str(node),driver=", ".join(sorted(drivers)),parent=usb.name,
                               hidden=read_text(usb/"bDeviceClass")=="09", **props).checked())
     for path, src, fs in mount_paths():
-        devices.append(Device("drive", Path(path).name, path, driver=fs, location=src).checked())
+        devices.append(volume_device(path,src,fs))
     return sorted(devices, key=lambda d: (d.hidden, list(TYPES).index(d.kind), natural(d.path)))
 
 
@@ -544,10 +587,16 @@ def check_destination(pr, device, target):
     if pr.kind == "flatpak":
         if device.kind == "drive" and Path.home().resolve().is_relative_to(resolved(target)):
             raise Problem("Выбери конкретную папку внутри домашнего каталога.")
-        state = sandbox_status(pr, [target])[0]
+        alias = device.kind in ("com","lpt") and device.path!=target
+        states = sandbox_status(pr, [target,device.path] if alias else [target])
+        state = states[0]
         if state != "rw" and not (state == "read" and device.kind == "drive"):
-            ending = ("Открой подсказку о доступе к папке." if device.kind == "drive"
-                      else "Проверь видимость узла в Bottles. Для порта попробуй прямой путь вместо by-id.")
+            if device.kind=="drive":
+                ending = "Открой подсказку о доступе к папке."
+            elif alias and states[-1]=="rw":
+                ending = f"Linux видит адаптер. В Bottles доступен прямой путь {device.path}. Проверь его и выбери «Напрямую»."
+            else:
+                ending = "Проверь видимость устройства в настройках Bottles Flatpak."
             raise Problem(f"Flatpak · {RIGHTS[state]}\n{target}\n{ending}")
 
 
@@ -580,12 +629,183 @@ def available_slots(d, manager, history, links):
     return []
 
 
-def slots_for(d, history, links):
-    names = [s for s, h in history.items() if (d.kind == "hid" and s == "HID "+d.vidpid)
-             or (d.kind != "hid" and h["target"] in d.paths)]
-    if d.kind in ("com","lpt","drive"):
-        names.extend(s for s, p in links.items() if s not in names and p in d.paths)
-    return sorted(names, key=natural)
+def match_rule(d, target):
+    # A connection token is evidence only for the lifetime of this process.
+    if d.kind == "drive":
+        mode = "volume" if d.mounted else "folder"
+    elif "/by-path/" in target and d.vidpid:
+        mode = "socket"
+    elif d.serial and d.vidpid:
+        mode = "unit"
+    else:
+        mode = "session"
+    rule = dict(mode=mode, vidpid=d.vidpid, serial=d.serial, interface=d.interface,
+                uuid=d.volume_uuid, path=target)
+    if mode == "session" or (mode == "volume" and not d.volume_uuid):
+        rule["session"] = SESSION + "/" + str(d.identity)
+    return rule
+
+
+def valid_rule(rule):
+    return (isinstance(rule,dict) and
+            rule.get("mode") in ("volume","folder","socket","unit","session") and
+            all(isinstance(rule.get(k),str) for k in ("vidpid","serial","interface","uuid","path"))
+            and all(isinstance(v,str) for v in rule.values())
+            and (rule["mode"] != "unit" or bool(rule["vidpid"] and rule["serial"]))
+            and (rule["mode"] != "socket" or "/by-path/" in rule["path"]))
+
+
+def matches(rule, d):
+    mode = rule["mode"]
+    if not d.identity or d.rights == "missing":
+        return False
+    if mode == "folder":
+        return d.kind == "drive" and not d.mounted and d.path == rule["path"]
+    if mode == "volume":
+        if not d.mounted or (rule["serial"] and rule["serial"] != d.serial):
+            return False
+        if rule["uuid"]:
+            return d.volume_uuid == rule["uuid"]
+    else:
+        if (d.vidpid,d.interface) != (rule["vidpid"],rule["interface"]):
+            return False
+        if mode == "socket":
+            return rule["path"] in d.paths
+        if mode == "unit":
+            return d.serial == rule["serial"]
+        if d.serial != rule["serial"] or rule["path"] not in d.paths:
+            return False
+    return rule.get("session") == SESSION + "/" + str(d.identity)
+
+
+def candidates(rule, kind, devices):
+    return [d for d in devices if d.kind == kind and matches(rule,d)]
+
+
+def ambiguous(rule, kind, devices):
+    if rule["mode"] == "volume" and rule["uuid"]:
+        # A duplicated UUID makes the by-uuid link ambiguous even with different serials.
+        return sum(d.mounted and d.volume_uuid == rule["uuid"] for d in devices) > 1
+    return len(candidates(rule,kind,devices)) > 1
+
+
+def check_live(d, target):
+    if not d.identity or device_numbers(d.path) != d.identity or device_numbers(target) != d.identity:
+        raise Problem("Устройство отключено или изменилось. Обнови список.")
+    if d.discovered:
+        devices = scan()
+        rule = match_rule(d,target)
+        if ambiguous(rule,d.kind,devices):
+            raise Problem("Несколько совпадений. Проверь серийный номер, интерфейс или разъём.")
+        if not any(item.key == d.key and item.identity == d.identity and target in item.paths
+                   and item.mounted == d.mounted and item.parent == d.parent for item in devices):
+            raise Problem("Состав устройств изменился. Обнови список.")
+
+
+STATES = {
+    "active":"Назначено", "external":"Настроено в Wine",
+    "conflict":"Конфликт ссылки", "registry":"Настройки Wine расходятся",
+    "missing":"Устройство отключено", "moved":"Прибор найден по другому пути",
+    "changed":"По этому пути другой прибор", "ambiguous":"Несколько совпадений",
+    "legacy":"Нужно подтвердить прибор", "pending":"Требуется восстановление",
+    "unverified":"Не удалось опознать прибор", "unmounted":"Том не смонтирован",
+}
+
+
+@dataclass(frozen=True)
+class Assignment:
+    slot: str
+    state: str
+    item: dict | None
+    link: str | None
+    checked: bool
+    registry: str | None
+    related: tuple
+    matched: Device | None
+
+    @property
+    def active(self):
+        return self.state in ("active","external") and self.matched is not None
+
+    @property
+    def title(self):
+        return self.item["label"] if self.item else "Назначение Wine"
+
+    @property
+    def wine_status(self):
+        if self.slot.endswith(":"):
+            return "Проверяется по ссылке"
+        if not self.checked:
+            return "Не проверено"
+        return self.registry if self.registry is not None else "Нет записи"
+
+    @property
+    def terms(self):
+        return " ".join((self.slot, self.title, STATES[self.state], self.link or "",
+                         self.registry or "", self.item["target"] if self.item else "",
+                         (self.item or {}).get("rule",{}).get("serial",""),
+                         *(d.key for d in self.related)))
+
+
+def resolve_assignments(devices, history, links, registry=None):
+    """Pure snapshot. Never query Wine, change a link, or promote a journal entry to a live mapping."""
+    values = registry or {}
+    result = {}
+    for slot in sorted(set(history) | set(links) | set(values),key=natural):
+        try:
+            kind = port_type(slot)
+        except Problem:
+            continue
+        item = history.get(slot)
+        link = links.get(slot)
+        checked, reg = slot in values, values.get(slot)
+        if not item and link is None and (not reg or (kind=="hid" and reg!="1")):
+            continue
+        rule = item.get("rule") if item else None
+        target = item["target"] if item else link or reg
+        paths = {link,reg,target}
+        relevant = [d for d in devices if d.kind == kind and (
+            (kind=="hid" and d.vidpid==slot[4:]) or
+            (kind!="hid" and any(p in paths for p in d.paths)))]
+        here = [d for d in relevant if d.identity and d.rights!="missing" and
+                (kind=="hid" or target in d.paths)]
+        found = candidates(rule,kind,devices) if rule else []
+        related = tuple(dict.fromkeys([*relevant,*found]))
+        matched = found[0] if len(found)==1 else None
+        if item and item.get("pending"):
+            state = "pending"
+        elif item and kind!="hid" and link!=target:
+            state = "conflict"
+        elif checked and ((item and item["after"] != reg) or
+                          (not item and link and reg and reg!=link)):
+            state = "registry"
+        elif not item:
+            state = "external"
+            matched = here[0] if len(here)==1 else None
+        elif not rule:
+            state = "legacy" if here else "missing"
+        elif ambiguous(rule,kind,devices):
+            state, matched = "ambiguous", None
+        elif matched and matched in here:
+            state = "active"
+        elif rule["mode"]=="volume" and not any(d.mounted for d in here) and not matched:
+            state = "unmounted"
+        elif matched:
+            state = "moved"
+        elif not here:
+            state = "missing"
+        elif rule.get("session") and any(d.vidpid==rule["vidpid"] and
+                d.serial==rule["serial"] and d.interface==rule["interface"] for d in here):
+            state = "unverified"
+        else:
+            state = "changed"
+        result[slot] = Assignment(slot,state,item,link,checked,reg,related,matched)
+    return result
+
+
+def slots_for(d, history, links, devices=None, registry=None):
+    states = resolve_assignments(devices if devices is not None else [d], history, links, registry)
+    return [s for s,a in states.items() if a.active and a.matched==d]
 
 
 def restore_note(slot, item):
@@ -598,6 +818,24 @@ def restore_note(slot, item):
     if item["before"] is not None:
         lines.append("Реестр   "+item["before"])
     return "\n".join(lines) or "Будет удалено только назначение диспетчера."
+
+
+def safe_report(profile,device,assignments,flat=None):
+    # Build from an allow-list. Device names, paths, aliases and logs may all contain secrets.
+    lines = ["Wine Devices "+VERSION, KINDS[profile.kind], TYPES[device.kind],
+             "Linux · "+RIGHTS[device.rights]]
+    if re.fullmatch(VIDPID,device.vidpid):
+        lines.append("VID:PID · "+device.vidpid)
+    if flat:
+        for i,state in enumerate(flat):
+            lines.append(("Прямой путь" if i==len(flat)-1 else "Ссылка "+str(i+1))+" · "+RIGHTS[state])
+    for a in assignments.values():
+        if device in a.related:
+            lines.append(a.slot+" · "+STATES[a.state])
+            if not a.slot.endswith(":"):
+                lines.append("Реестр · "+("проверен" if a.checked else "не проверен"))
+    lines.append("Проверка настроек не подтверждает связь с прибором.")
+    return "\n".join(lines)
 
 
 class Registry:
@@ -660,11 +898,12 @@ class Registry:
             child = parent
         raise Problem(f"Нет надёжного ответа от Wine при чтении {key}. Проверь права и версию Wine.")
 
-    def read(self,slot):
+    def read(self,slot,data=None):
         if not reg_key(slot):
             return None
         key,name,typ = reg_key(slot)
-        data = self.query(key)
+        if data is None:
+            data = self.query(key)
         for s in data.splitlines():
             if not re.match(r"^\s*"+re.escape(name)+r"(\s|$)",s,re.I):
                 continue
@@ -682,6 +921,23 @@ class Registry:
             return value
         return None
 
+    def snapshot(self, slots, hid=(), ports=True):
+        result = {}
+        if ports:
+            table = self.query(PORTS)
+            known = {s for s in slots if s.startswith(("COM","LPT"))}
+            for name in re.findall(r"^\s*((?:COM|LPT)[1-9]\d{0,2})\s+", table, re.M | re.I):
+                if int(name[3:]) <= 255:
+                    known.add(name.upper())
+            for name in known:
+                try:
+                    result[name] = self.read(name,table)
+                except Problem:
+                    result[name] = "Нестандартное значение"
+        for name in hid:
+            result[name] = self.read(name)
+        return result
+
     def write(self,slot,value):
         key,name,typ = reg_key(slot)
         if value is None:
@@ -691,17 +947,16 @@ class Registry:
         if self.read(slot) != value:
             raise Problem("Wine не подтвердил запись параметра "+name+".")
 
-    def diagnose(self,d,slots):
+    def diagnose(self,d,slots,values=None):
         rows = [d.title, f"Linux   {d.path}", "Префикс   "+str(self.prefix), ""]
         if d.kind in ("com","lpt"):
             winmap = self.query(MAP+("\\"+("SERIALCOMM" if d.kind=="com" else "PARALLEL PORTS")))
-            usermap = self.query(PORTS)
+            values = self.snapshot(slots) if values is None else values
             ports = sorted(set(re.findall(r"\b(?:COM|LPT)\d+\b",winmap.upper())),key=natural)
             for s in slots:
                 rows.append(s+(" есть в списке портов Wine." if s in ports else " отсутствует в списке портов Wine."))
-                for line in usermap.splitlines():
-                    if re.match(r"^\s*"+re.escape(s)+r"\s+",line,re.I):
-                        rows.append("Привязка в реестре   "+"  ".join(line.split()[2:]))
+                if values.get(s):
+                    rows.append("Привязка в реестре   "+values[s])
             rows += ["Порты Wine   "+(", ".join(ports) or "нет записей"),
                      "При расхождении закрой приложения этого префикса, дождись выхода Wine и запусти их снова."]
         elif d.kind == "drive":
@@ -718,7 +973,7 @@ class Registry:
                         found.append(part+"  ·  "+ln.strip().split("\\")[-1])
             rows += ["Идентификатор   "+needle,*(found or ["Совпадений в реестре устройств Wine нет."])]
             if d.kind=="hid":
-                pref = self.read("HID "+d.vidpid)
+                pref = self.read("HID "+d.vidpid) if values is None else values.get("HID "+d.vidpid)
                 rows.append("Параметр HidRaw   "+({"1":"включён","0":"отключён"}.get(pref,"по умолчанию")))
                 if re.search(r"(?im)^\s*DisableHidraw\s+REG_DWORD\s+0x0*1\s*$",self.query(BUS)):
                     rows.append("В этом префиксе отключён Hidraw для всех устройств (DisableHidraw).")
@@ -737,10 +992,13 @@ class Manager:
         self.reg = Registry(self.prefix, loader, profile)
         self.profile = self.reg.profile
         self.state = self.prefix/".wine-devices-v1.json"
+        self.directories = (device_numbers(self.prefix),device_numbers(self.dos))
 
     def check(self):
         if not prefix_ok(self.prefix):
             raise Problem("Укажи существующий префикс Wine. Выбери папку, внутри которой находится drive_c.")
+        if self.directories != (device_numbers(self.prefix),device_numbers(self.dos)):
+            raise Problem("Префикс или dosdevices заменён. Выбери префикс заново.")
         self.profile.check()
         if self.prefix.stat().st_uid != os.getuid() or not os.access(self.dos,os.W_OK):
             raise Problem("Префикс должен принадлежать текущему пользователю и разрешать запись в dosdevices.")
@@ -770,6 +1028,11 @@ class Manager:
             for s,item in data.items():
                 kind=port_type(s)
                 if not isinstance(item,dict) or not all(isinstance(item.get(k),str) for k in ("path","label","target")):
+                    raise ValueError()
+                if "rule" in item and (not valid_rule(item["rule"]) or item["rule"]["path"] != item["target"]):
+                    raise ValueError()
+                if "moving_to" in item and (not item.get("pending") or kind=="hid" or
+                        not isinstance(item["moving_to"],str) or not os.path.isabs(item["moving_to"])):
                     raise ValueError()
                 if not all(k in item and (item[k] is None or isinstance(item[k],str)) for k in ("link","before","after")):
                     raise ValueError()
@@ -819,8 +1082,7 @@ class Manager:
         kind=port_type(slot)
         if kind!=d.kind or target not in d.paths or (kind=="hid" and slot!="HID "+d.vidpid):
             raise Problem("Тип устройства и назначение не совпадают.")
-        if not d.identity or device_numbers(target)!=d.identity or device_numbers(d.path)!=d.identity:
-            raise Problem("Устройство отключено или изменилось. Обнови список.")
+        check_live(d,target)
         if access(target,kind) not in (("read","rw") if kind=="drive" else ("rw",)):
             raise Problem("Недостаточно прав на устройство в Linux. Проверь раздел «Доступ».")
         if kind in ("com","lpt") and (not target.isascii() or not target.startswith("/dev/") or
@@ -839,21 +1101,21 @@ class Manager:
         after={"drive":None,"hid":"1"}.get(kind,target)
         if before==after and (kind=="hid" or link==target):
             raise Problem("Это назначение уже настроено в Wine.")
-        return dict(label=d.title, path=d.path, target=target, before=before,after=after,
+        return dict(label=d.title, path=d.path, target=target, rule=match_rule(d,target), before=before,after=after,
                     link=link, pending=True)
 
     def apply(self,d,slot,plan):
         with self.lock():
             if self.plan(d,slot,plan["target"])!=plan:
                 raise Problem("Параметры изменились после выбора. Проверь их перед повторным назначением.")
+            check_live(d,plan["target"])
             history=self.history()
             history[slot]=dict(plan)
             self.save(history)
             try:
                 if plan["before"]!=plan["after"]:
                     self.reg.write(slot,plan["after"])
-                if device_numbers(plan["target"])!=d.identity:
-                    raise Problem("Устройство отключено во время назначения.")
+                check_live(d,plan["target"])
                 if port_type(slot)!="hid":
                     self.set_link(slot,plan["link"],plan["target"])
                 history[slot]["pending"]=False
@@ -865,11 +1127,78 @@ class Manager:
                     raise Problem(f"{exc}\nНе удалось завершить восстановление. Открой «Назначения».\n{undo}") from exc
                 raise
 
+    def identify(self,slot,expected,d):
+        """Only after explicit confirmation. No changes to Wine or to rollback data."""
+        with self.lock():
+            history = self.history()
+            item = history.get(slot)
+            if not item or item!=expected or item.get("pending"):
+                raise Problem("Назначение изменилось. Обнови список.")
+            target = item["target"]
+            if port_type(slot)!=d.kind or (d.kind=="hid" and slot!="HID "+d.vidpid):
+                raise Problem("Интерфейс не совпадает с назначением.")
+            if d.kind=="hid":
+                target = d.path
+            elif target not in d.paths:
+                raise Problem("Проверь текущий путь назначения.")
+            check_live(d,target)
+            if self.reg.read(slot)!=item["after"] or (d.kind!="hid" and self.link(slot)!=target):
+                raise Problem("Настройки изменились вне диспетчера. Подтверждение отменено.")
+            check_live(d,target)
+            item.update(label=d.title,path=d.path,target=target,rule=match_rule(d,target))
+            self.save(history)
+
+    def move(self,slot,expected,d,target):
+        """Adjust a known device's path while retaining the original undo point."""
+        with self.lock():
+            history = self.history()
+            old = history.get(slot)
+            if not old or old!=expected or old.get("pending") or d.kind!=port_type(slot):
+                raise Problem("Назначение изменилось. Обнови список.")
+            if (d.kind=="hid" or target not in d.paths or target==old["target"] or
+                    not old.get("rule") or not matches(old["rule"],d)):
+                raise Problem("Прибор или путь не совпадает с назначением.")
+            if d.kind!="drive" and (not target.isascii() or not target.startswith("/dev/") or
+                                      not Path(target).is_char_device()):
+                raise Problem("Недопустимый путь порта.")
+            if access(target,d.kind) not in (("read","rw") if d.kind=="drive" else ("rw",)):
+                raise Problem("Недостаточно прав в Linux.")
+            check_live(d,target)
+            check_destination(self.profile,d,target)
+            if self.reg.read(slot)!=old["after"] or self.link(slot)!=old["target"]:
+                raise Problem("Ссылка или реестр изменены извне. Операция отменена.")
+            check_live(d,target)
+            history[slot] = dict(old,pending=True,moving_to=target)
+            self.save(history)
+            try:
+                if d.kind!="drive":
+                    self.reg.write(slot,target)
+                check_live(d,target)
+                self.set_link(slot,old["target"],target)
+                updated = dict(old,path=d.path,target=target,rule=match_rule(d,target),
+                               after=None if d.kind=="drive" else target)
+                self.save({**history,slot:updated})
+            except Exception:
+                self.restore(slot,history)
+                raise
+
     def restore(self,slot,history):
         item=history[slot]
         current=self.reg.read(slot)
         old, new=item["before"],item["after"]
         current_link=self.link(slot)
+        if "moving_to" in item:
+            dest = item["moving_to"]
+            allowed = (None,) if port_type(slot)=="drive" else (new,dest)
+            if current not in allowed or current_link not in (item["target"],dest,None):
+                raise Problem("Внешние изменения. Восстановление переноса остановлено.")
+            if current!=new:
+                self.reg.write(slot,new)
+            self.set_link(slot,current_link,item["target"])
+            item.pop("moving_to")
+            item["pending"]=False
+            self.save(history)
+            return
         allowed=(item["link"],item["target"])
         if item.get("pending"):
             allowed += (None,)
@@ -1074,6 +1403,8 @@ def permissions(d,action):
         raise Problem("Нет устройства для изменения доступа.")
     if device_numbers(d.path)!=d.identity:
         raise Problem("Устройство переподключено. Обнови список.")
+    if d.discovered and action in ("once","remember"):
+        check_live(d,d.path)
     if not all(Path(p).is_file() for p in ("/usr/bin/pkexec","/usr/bin/setfacl","/usr/bin/getfacl")):
         raise Problem("Установи пакеты Fedora командой sudo dnf install polkit acl.")
     persistent=action in ("remember","forget")
@@ -1103,7 +1434,7 @@ MARK = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox
 <g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
 <path d="M25 14v10m14-10v10M17 24h30M20 24v7a12 12 0 0 0 24 0v-7M32 43v6q0 5 5 5h4"/>
 </g><circle cx="32" cy="33" r="3.5" fill="#7af0cd"/></svg>"""
-FEDORA = "sudo dnf install python3-gobject gtk4 libadwaita polkit acl wine"
+FEDORA = "sudo dnf install python3-gobject python3-pyudev gtk4 libadwaita polkit acl wine"
 
 
 def fedora_dependencies(opts):
@@ -1115,7 +1446,7 @@ def fedora_dependencies(opts):
         return
     if not fedora or not sys.stdin.isatty() or Path("/run/ostree-booted").exists():
         return
-    packages=["python3-gobject","gtk4","libadwaita","polkit","acl"]
+    packages=["python3-gobject","python3-pyudev","gtk4","libadwaita","polkit","acl"]
     if not (opts.wine or shutil.which("wine") or shutil.which("wine64") or
             any(p.kind in ("native","flatpak") for p in profiles())):
         packages.append("wine")
@@ -1176,10 +1507,12 @@ def cli():
     return args
 
 FILTERS = (("all","Все устройства"), ("com","COM и LPT"), ("hid","HID"),
-           ("usb","Другие USB"), ("drive","Диски и папки"), ("links","Назначения"))
+           ("usb","Другие USB"), ("drive","Диски и папки"), ("links","Назначения"),
+           ("programs","Профили программ"), ("recent","Недавно подключённые"))
 SYMBOLS = {"com":"network-wired-symbolic", "lpt":"printer-symbolic",
            "drive":"drive-removable-media-symbolic", "hid":"input-gaming-symbolic",
-           "usb":"drive-harddisk-usb-symbolic", "links":"insert-link-symbolic"}
+           "usb":"drive-harddisk-usb-symbolic", "links":"insert-link-symbolic",
+           "programs":"application-x-executable-symbolic"}
 
 
 def config_file():
@@ -1228,6 +1561,175 @@ def start_program(pr, loader, program):
             log.seek(0)
             raise Problem(f"Ошибка запуска ({rc}). "+decode_output(log.read(900)))
     return "Команда выполнена"
+
+
+@dataclass(frozen=True)
+class SavedProgram:
+    name: str
+    prefix: str
+    kind: str
+    runner: str
+    loader: str
+    exe: str
+    bindings: dict
+
+    def validate(self):
+        for value in (self.name,self.prefix,self.kind,self.runner,self.loader,self.exe):
+            if not isinstance(value,str) or "\0" in value or "\n" in value:
+                raise ValueError()
+        if (not self.name.strip() or len(self.name)>100 or self.kind not in ("wine","native","flatpak")
+                or not Path(self.prefix).is_absolute() or not Path(self.exe).is_absolute()
+                or Path(self.exe).suffix.lower()!=".exe" or not isinstance(self.bindings,dict)):
+            raise ValueError()
+        for slot,rule in self.bindings.items():
+            port_type(slot)
+            if not valid_rule(rule):
+                raise ValueError()
+
+
+def programs_file():
+    return config_file().with_name("programs.json")
+
+
+def load_programs():
+    path = programs_file()
+    if not os.path.lexists(path):
+        return {}
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size>2**20:
+            raise ValueError()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data,list):
+            raise ValueError()
+        result = {}
+        for record in data:
+            program = SavedProgram(**record)
+            program.validate()
+            if program.name in result:
+                raise ValueError()
+            result[program.name] = program
+        return result
+    except (ValueError,TypeError,Problem) as exc:
+        raise Problem(f"Не удалось прочитать профили. Файл сохранён без изменений.\n{path}") from exc
+
+
+def save_programs(expected, programs):
+    path = programs_file()
+    path.parent.mkdir(parents=True,exist_ok=True)
+    fd = os.open(path.parent,os.O_DIRECTORY|os.O_RDONLY)
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if load_programs()!=expected:
+            raise Problem("Список профилей изменился. Открой раздел заново.")
+        for p in programs.values():
+            p.validate()
+        data = json.dumps([asdict(p) for p in programs.values()],indent=2).encode()
+        if len(data)>2**20:
+            raise Problem("Слишком много профилей.")
+        new_file(path,data)
+    finally:
+        os.close(fd)
+
+
+def rule_name(rule):
+    if rule["mode"]=="socket":
+        return rule["path"]
+    if rule["mode"]=="folder":
+        return rule["path"]
+    return " · ".join(filter(None,(rule["vidpid"],rule["serial"],rule["uuid"],
+                                   "инт. "+rule["interface"] if rule["interface"] else ""))) or rule["path"]
+
+
+def program_difference(slot,rule,a,devices):
+    if not a:
+        return "Нет назначения"
+    if not a.item:
+        return "Назначение создано вне диспетчера"
+    if a.state!="active":
+        return STATES[a.state]
+    if ambiguous(rule,port_type(slot),devices):
+        return STATES["ambiguous"]
+    if not matches(rule,a.matched):
+        return "Нужен другой прибор или разъём"
+    if a.matched.rights!="rw" and not (a.matched.kind=="drive" and a.matched.rights=="read"):
+        return "Нет доступа в Linux. Открой «Права…» в карточке прибора."
+    return ""
+
+
+def matching_programs(programs,devices,connections):
+    """Only unambiguous requirements may suggest a profile. No runner or Wine I/O."""
+    for program in programs.values():
+        for slot,rule in program.bindings.items():
+            kind = port_type(slot)
+            found = candidates(rule,kind,devices)
+            if (len(found)==1 and found[0].connection in connections and
+                    not ambiguous(rule,kind,devices)):
+                yield program
+                break
+
+
+def program_inventory(manager):
+    devices = scan()
+    history = manager.history()
+    paths = {d.path for d in devices}
+    for item in history.values():
+        target = item["target"]
+        if item.get("rule",{}).get("mode")=="folder" and target not in paths and Path(target).is_dir():
+            devices.append(folder_device(target))
+            paths.add(target)
+    return devices, history, existing_links(manager.prefix)
+
+
+def check_program(manager, program, launch=False):
+    """Run only for a user action. A successful check never writes a mapping or grants access."""
+    program.validate()
+    pr = manager.profile
+    manager.check()
+    if (str(pr.path),pr.kind,pr.runner) != (program.prefix,program.kind,program.runner):
+        raise Problem("Выбери сохранённый префикс и его раннер. При смене раннера обнови профиль.")
+    if pr.kind=="wine" and manager.reg.loader!=program.loader:
+        raise Problem("Выбран другой Wine. Проверь загрузчик в меню или обнови профиль.")
+    exe = Path(program.exe)
+    if not exe.is_file() or not os.access(exe,os.R_OK) or resolved(exe)!=exe:
+        raise Problem("Выбери заново доступный EXE в установленной программе.")
+    executable = device_numbers(exe)
+    devices,history,links = program_inventory(manager)
+    current = resolve_assignments(devices,history,links)
+    for slot,rule in program.bindings.items():
+        problem = program_difference(slot,rule,current.get(slot),devices)
+        if problem:
+            raise Problem(slot+" · "+problem)
+        a = current[slot]
+        target = a.matched.path if slot.startswith("HID ") else a.link
+        check_live(a.matched,target)
+        try:
+            check_destination(pr,a.matched,target)
+        except Problem as exc:
+            raise Problem(f"{slot} · {exc}") from exc
+    # Validate that the selected runner and the saved EXE are visible before invoking reg.exe.
+    invocation(pr,manager.reg.loader,str(exe),cwd=exe.parent)
+    hid = [s for s in program.bindings if s.startswith("HID ")]
+    ports = any(s.startswith(("COM","LPT")) for s in program.bindings)
+    values = manager.reg.snapshot(program.bindings,hid,ports)
+    if hid and re.search(r"(?im)^\s*DisableHidraw\s+REG_DWORD\s+0x0*1\s*$",manager.reg.query(BUS)):
+        raise Problem("В этом префиксе отключён HidRaw. Проверь DisableHidraw в WineBus.")
+    # Registry reads may start Wine and change dosdevices. Re-scan before the actual launch.
+    manager.check()
+    now, saved, actual = program_inventory(manager)
+    verified = resolve_assignments(now,saved,actual,values)
+    for slot,rule in program.bindings.items():
+        a = verified.get(slot)
+        problem = program_difference(slot,rule,a,now)
+        if problem:
+            raise Problem(slot+" · "+problem)
+        if a.item!=current[slot].item or a.matched!=current[slot].matched:
+            raise Problem(slot+" · Прибор или назначение изменилось. Повтори проверку.")
+        target = a.matched.path if slot.startswith("HID ") else a.link
+        check_live(a.matched,target)
+    if device_numbers(exe)!=executable:
+        raise Problem("EXE изменился. Проверь путь перед запуском.")
+    result = start_program(pr,manager.reg.loader,str(exe)) if launch else "Настройки проверены"
+    return result,values
 
 
 def clean(s):
@@ -1322,6 +1824,16 @@ class Controller:
         self.devices = []
         self.links = {}
         self.history = {}
+        self.assignments = {}
+        self.registry = {}
+        self.checked_at = 0
+        self.programs = {}
+        self.program_error = ""
+        self.recent = {}
+        self.interfaces = {}
+        self.event_timer = 0
+        self.udev_watch = 0
+        self.volume_signals = []
         self.probes = {}
         self.chosen = {}
         self.mode = "all"
@@ -1361,6 +1873,7 @@ class Controller:
         top = Adw.HeaderBar()
         top.set_title_widget(Adw.WindowTitle(title="Устройства Wine"))
         top.pack_start(button("Обновить",self.refresh,"view-refresh-symbolic"))
+        top.pack_start(button("Профили программ",self.show_programs,"view-grid-symbolic"))
         top.pack_end(self.menu())
         left.add_top_bar(top)
         self.switcher = Gtk.Button()
@@ -1378,7 +1891,7 @@ class Controller:
         self.category = Gtk.DropDown.new_from_strings([s for _,s in FILTERS])
         self.category.set_hexpand(True)
         self.category.connect("notify::selected",self.filter_change)
-        folder = button("Добавить папку",self.pick_folder,"folder-new-symbolic")
+        self.add_button = button("Добавить папку",self.add_item,"folder-new-symbolic")
         self.rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.rows.add_css_class("navigation-sidebar")
         self.rows.connect("row-selected",self.selected)
@@ -1387,7 +1900,7 @@ class Controller:
         self.count = label("Поиск устройств…","dim-label")
         self.count.add_css_class("caption")
         self.spinner = Gtk.Spinner()
-        left.set_content(box(box(self.switcher,self.search,box(self.category,folder,horizontal=True),pad=12),
+        left.set_content(box(box(self.switcher,self.search,box(self.category,self.add_button,horizontal=True),pad=12),
                              self.list_scroll,box(self.spinner,self.count,horizontal=True,pad=12),gap=0))
         self.split.set_sidebar(Adw.NavigationPage.new(left,"Устройства"))
 
@@ -1405,6 +1918,7 @@ class Controller:
         self.update_caption()
         self.refresh()
         self.timer = GLib.timeout_add_seconds(4,self.poll)
+        self.watch_events()
 
     def close(self,*_):
         if self.busy:
@@ -1412,6 +1926,12 @@ class Controller:
             return True
         self.dead = True
         GLib.source_remove(self.timer)
+        if self.event_timer:
+            GLib.source_remove(self.event_timer)
+        if self.udev_watch:
+            GLib.source_remove(self.udev_watch)
+        for monitor,signal in self.volume_signals:
+            monitor.disconnect(signal)
         return False
 
     def note(self,text):
@@ -1520,10 +2040,14 @@ class Controller:
                  ("Выбрать Wine для обычных префиксов",self.loader_dialog),
                  ("Вернуть системный Wine",lambda:self.set_loader("")),
                  ("Обновить список", self.refresh),
-                 ("Справка",self.help), ("Найти устройство",self.focus_search)]
+                 ("Справка",self.help), ("Найти устройство",self.focus_search),
+                 ("Профили программ",self.show_programs), ("Создать профиль программы",self.add_program),
+                 ("Недавно подключённые",lambda:self.category.set_selected(7)),
+                 ("Сверить порты с реестром Wine",lambda:self.verify_slot("COM"))]
         if Path(__file__).parent != Path("/usr/bin"):
             items.append(("Установить ярлык",lambda:self.report("Ярлык установлен",str(install()))))
-        shortcuts = {0:"<Control>b",1:"<Control>n",3:"<Control>o",9:"F5",10:"F1",11:"<Control>f"}
+        shortcuts = {0:"<Control>b",1:"<Control>n",3:"<Control>o",9:"F5",10:"F1",11:"<Control>f",
+                     12:"<Control>p",13:"<Control><Shift>p"}
         for i,(name,fn) in enumerate(items):
             action = Gio.SimpleAction.new("cmd"+str(i),None)
             def activate(*_, cb=fn):
@@ -1664,6 +2188,9 @@ class Controller:
         self.probes.clear()
         self.chosen.clear()
         self.history, self.links, self.devices = {},{},[]
+        self.registry.clear()
+        self.folders.clear()
+        self.last = None
         self.ready = False
         self.populate()
         self.search.set_text("")
@@ -1684,42 +2211,135 @@ class Controller:
             except OSError as exc:
                 self.note("Не удалось записать настройки. "+str(exc))
 
-    def poll(self):
-        if not self.dead and not self.busy and not self.modal and self.win.is_active():
-            self.refresh(True)
-        return not self.dead
+    def watch_events(self):
+        volumes = Gio.VolumeMonitor.get()
+        for signal in ("mount-added","mount-removed","mount-changed","volume-added","volume-removed"):
+            self.volume_signals.append((volumes,volumes.connect(signal,self.queue_refresh)))
+        try:
+            import pyudev
+            monitor = pyudev.Monitor.from_netlink(pyudev.Context())
+            for system in ("tty","usb","hidraw","block","usbmisc","printer"):
+                monitor.filter_by(subsystem=system)
+            monitor.start()
+            conditions = GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR
+            self.udev_watch = GLib.io_add_watch(monitor.fileno(),GLib.PRIORITY_DEFAULT,
+                                                 conditions,self.udev_event,monitor)
+        except (ImportError,OSError,RuntimeError,ValueError,AttributeError,TypeError):
+            # A restricted session may lack access to netlink. Keep polling.
+            self.udev_watch = 0
 
-    def refresh(self,silent=False):
+    def udev_event(self,fd,condition,monitor):
+        if not self.dead and condition==GLib.IOCondition.IN:
+            try:
+                if monitor.poll(timeout=0) is not None:
+                    self.queue_refresh()
+                return True
+            except (OSError,ValueError):
+                pass
+        self.udev_watch = 0
+        return False
+
+    def queue_refresh(self,*_):
+        if self.dead:
+            return
+        if self.event_timer:
+            GLib.source_remove(self.event_timer)
+        self.event_timer = GLib.timeout_add(350,self.flush_events)
+
+    def flush_events(self):
+        if self.busy or self.modal or self.polling:
+            return True
+        self.event_timer = 0
+        self.refresh(True)
+        return False
+
+    def poll(self):
+        if self.dead:
+            return False
+        if not self.busy and not self.modal:
+            now = time.monotonic()
+            expired = {key for key,at in self.recent.items() if now - at >= 300}
+            for key in expired:
+                self.recent.pop(key)
+            stale = self.registry and now - self.checked_at > 60
+            if stale:
+                self.registry.clear()
+            if stale or (expired and self.mode=="recent"):
+                self.populate()
+            if not self.event_timer and (self.win.is_active() or not self.udev_watch):
+                self.refresh(True)
+        return True
+
+    def arrivals(self,old):
+        seen = {d.connection for d in self.devices}
+        self.recent = {key:at for key,at in self.recent.items() if key in seen}
+        if old is None:
+            return
+        added = {d.connection for d in self.devices if d.kind!="drive" or d.mounted} - old
+        if not added:
+            return
+        self.recent.update(dict.fromkeys(added,time.monotonic()))
+        for program in matching_programs(self.programs,self.devices,added):
+            self.notify_program(program.name)
+
+    def notify_program(self,name):
+        toast = Adw.Toast.new(GLib.markup_escape_text(clean("Прибор для «"+name+"» подключён")))
+        toast.set_button_label("Открыть профиль")
+        toast.set_timeout(10)
+        toast.connect("button-clicked",lambda *_:self.open_program(name))
+        self.overlay.add_toast(toast)
+
+    def open_program(self,name):
+        if name in self.programs and not self.busy and not self.modal:
+            self.chosen["programs"] = name
+            self.show_programs()
+            self.populate()
+            self.split.set_show_content(True)
+
+    def refresh(self,silent=False,values=None,after=None):
         m, folders = self.manager, tuple(self.folders)
         def read():
             nodes = scan()
-            paths = {d.path for d in nodes}
-            for p in folders:
-                if p not in paths:
-                    nodes.append(Device("drive",Path(p).name,p).checked())
             history, warning = {}, ""
             try:
                 m.check()
                 history = m.history()
             except (OSError,Problem) as exc:
                 warning = str(exc)
-            return nodes, existing_links(m.prefix), history, warning
+            paths = {d.path for d in nodes}
+            remembered = [v["target"] for v in history.values() if v.get("rule",{}).get("mode")=="folder"]
+            for p in dict.fromkeys((*folders,*remembered)):
+                if p not in paths and Path(p).is_dir():
+                    nodes.append(Device("drive",Path(p).name,p).checked())
+            try:
+                programs, error = load_programs(), ""
+            except (OSError,Problem) as exc:
+                programs,error = {},str(exc)
+            return nodes, existing_links(m.prefix), history, warning, programs, error
         def loaded(data):
             if m is not self.manager:
                 return
             if silent and data==self.last:
                 return
-            self.devices,self.links,self.history,self.warning = self.last = data
+            old = {d.connection for d in self.devices} if self.last is not None else None
+            self.devices,self.links,self.history,self.warning,self.programs,self.program_error = self.last = data
+            self.arrivals(old)
+            self.registry = values or {}
+            self.checked_at = time.monotonic() if values else 0
             self.ready = not self.warning
             self.probes.clear()
             self.populate()
+            if after:
+                after()
         self.work("Обновление…",read,loaded,silent)
 
     def counter(self):
-        self.count.set_text(f"В списке  {self.nshown}   ·   Назначений  {len(self.history)}")
+        self.count.set_text(f"В списке  {self.nshown}   ·   Назначений  {len(self.assignments)}")
 
     def filter_change(self,*_):
         self.mode = FILTERS[self.category.get_selected()][0]
+        self.add_button.set_icon_name("list-add-symbolic" if self.mode=="programs" else "folder-new-symbolic")
+        self.add_button.set_tooltip_text("Создать профиль" if self.mode=="programs" else "Добавить папку")
         self.populate()
 
     def toggle_system(self):
@@ -1727,6 +2347,7 @@ class Controller:
         self.populate()
 
     def populate(self):
+        self.assignments = resolve_assignments(self.devices,self.history,self.links,self.registry)
         pick = self.chosen.get(self.mode)
         self.filling = True
         while self.rows.get_row_at_index(0):
@@ -1745,7 +2366,7 @@ class Controller:
             mark.set_pixel_size(20)
             content = box(mark,cell,horizontal=True,pad=8,gap=12)
             if slots:
-                short = "HidRaw" if icon=="hid" else slots[0]
+                short = "HidRaw" if slots[0].startswith("HID ") else slots[0]
                 badge = Gtk.Label(label=short+(f" +{len(slots)-1}" if len(slots)>1 else ""))
                 badge.add_css_class("accent")
                 badge.add_css_class("caption-heading")
@@ -1756,27 +2377,57 @@ class Controller:
             self.nshown += 1
             if key == pick:
                 self.rows.select_row(row)
-        if self.mode == "links":
-            for slot,h in sorted(self.history.items(),key=lambda x:natural(x[0])):
-                terms = (slot+" "+h["label"]+" "+h["target"]).casefold()
+        if self.mode == "programs":
+            for name,p in sorted(self.programs.items(),key=lambda kv:natural(kv[0])):
+                terms = " ".join((name,p.prefix,p.exe,*p.bindings)).casefold()
                 if all(t in terms for t in wanted):
-                    add(slot,slot+" · "+h["label"],h["target"],
-                        "Операция прервана" if h.get("pending") else "Можно отменить",
-                        "links",(slot,h),h.get("pending",False))
+                    same_prefix = p.prefix==str(self.profile.path) and p.kind==self.profile.kind
+                    add(name,name,display_path(p.prefix),", ".join(p.bindings) or "Только запуск",
+                        "programs",p,not same_prefix)
+        elif self.mode == "links":
+            for slot,a in self.assignments.items():
+                if all(t in a.terms.casefold() for t in wanted):
+                    add(slot,slot+" · "+a.title,a.link or (a.item or {}).get("target") or a.registry or "—",
+                        STATES[a.state],"links",a,not a.active)
         else:
+            groups = {}
             for d in self.devices:
                 if self.hide_system and d.hidden and not wanted:
                     continue
-                if self.mode != "all" and d.kind != self.mode and not (self.mode=="com" and d.kind=="lpt"):
+                if self.mode not in ("all","recent",d.kind) and not (self.mode=="com" and d.kind=="lpt"):
                     continue
-                slots = slots_for(d,self.history,self.links)
-                terms = " ".join((d.title,d.kind,d.path,d.vendor,d.serial,d.location,d.driver,
-                                  d.vidpid,*d.aliases,*slots)).casefold()
-                if not all(t in terms for t in wanted):
+                # A sysfs USB parent identifies one physical connection, unlike VID:PID.
+                key = "usb:"+d.parent if d.parent else d.key
+                groups.setdefault(key,[]).append(d)
+            for key,group in groups.items():
+                if self.mode=="recent" and not any(d.connection in self.recent for d in group):
                     continue
-                add(d.key,d.title,d.path,RIGHTS[d.rights],d.kind,d,d.rights!="rw",slots)
+                related = [a for a in self.assignments.values() if any(d in a.related for d in group)]
+                slots = [a.slot for a in related if a.active and a.matched in group]
+                def searchable(d):
+                    return " ".join((d.title,d.kind,d.path,d.vendor,d.serial,d.location,d.driver,
+                        d.vidpid,d.volume_uuid,*d.aliases,*(a.slot+" "+STATES[a.state]
+                        for a in related if d in a.related))).casefold()
+                matches_search = [d for d in group if all(t in searchable(d) for t in wanted)]
+                if not matches_search:
+                    continue
+                d = matches_search[0]
+                alerts = [a for a in related if not a.active]
+                status = (alerts[0].slot+" · "+STATES[alerts[0].state]) if alerts else RIGHTS[d.rights]
+                if len(group)==1:
+                    add(d.key,d.title,d.path,status,d.kind,d,bool(alerts) or d.rights!="rw",slots)
+                else:
+                    if wanted:
+                        self.interfaces[key] = d.key
+                    kinds = {"drive":"Диск","com":"COM","lpt":"LPT","usb":"USB","hid":"HID"}
+                    overview = " · ".join(dict.fromkeys(kinds[node.kind] for node in group))
+                    missing = sum(node.rights!="rw" for node in group)
+                    if not alerts:
+                        status = f"Интерфейсов  {len(group)}" + (f"  ·  С ограничениями  {missing}" if missing else "")
+                    add(key,group[0].title,overview,status,group[0].kind,tuple(group),bool(alerts or missing),slots)
         empty = label("Нет совпадений" if wanted else
-             ("Назначений пока нет" if self.mode=="links" else "Нет устройств"),"dim-label",True)
+             {"links":"Назначений пока нет","programs":"Нет профилей","recent":"Нет новых подключений"}.get(
+                 self.mode,"Нет устройств"),"dim-label",True)
         empty.set_xalign(.5)
         self.rows.set_placeholder(empty)
         if not self.rows.get_selected_row() and self.nshown:
@@ -1791,14 +2442,24 @@ class Controller:
         value = row.obj if row else None
         if row:
             self.chosen[self.mode] = row.key
-        self.heading.set_title("Назначение" if self.mode=="links" else "Свойства")
+        self.heading.set_title({"links":"Назначение","programs":"Профиль программы"}.get(self.mode,"Свойства"))
         self.heading.set_subtitle(clean(self.profile.title))
         page = box(gap=18,pad=20)
         if self.warning and (value is not None or prefix_ok(self.profile.path)):
             page.append(label(self.warning,"warning",True))
             page.append(button("Выбрать префикс",self.pick_prefix))
         if value is None:
-            if not prefix_ok(self.profile.path):
+            if self.mode=="programs" and not self.search.get_text().strip():
+                status = Adw.StatusPage(title="Профили программ",
+                    description=self.program_error or "Сохрани EXE и нужные назначения для выбранного префикса.",
+                    icon_name=SYMBOLS["programs"])
+                buttons = button("Создать профиль",self.add_program,style="suggested-action")
+            elif self.mode=="recent" and not self.search.get_text().strip():
+                status = Adw.StatusPage(title="Новых подключений нет",
+                    description="Здесь появятся устройства, подключённые за последние 5 минут работы диспетчера.",
+                    icon_name="document-open-recent-symbolic")
+                buttons = button("Все устройства",lambda:self.category.set_selected(0))
+            elif not prefix_ok(self.profile.path):
                 status = Adw.StatusPage(title="Выбери префикс Wine",
                     description="Открой папку с drive_c или выбери бутылку Bottles. Для первого запуска можно создать ~/.wine.",
                     icon_name="folder-symbolic")
@@ -1824,8 +2485,24 @@ class Controller:
             page.append(status)
         elif isinstance(value,Device):
             self.device_details(page,value)
+        elif isinstance(value,tuple):
+            index = next((i for i,d in enumerate(value) if d.key==self.interfaces.get(row.key)),0)
+            flags = {"rw":"rw","read":"r","none":"—","missing":"?"}
+            choices = [f"{d.path}  ·  {flags[d.rights]}" for d in value]
+            selector = combo("Интерфейс",choices,index)
+            selector.set_subtitle(RIGHTS[value[index].rights])
+            def switch(choice,*_):
+                current = choice.get_selected()
+                if current < len(value) and listing.get_selected_row()==row:
+                    self.interfaces[row.key] = value[current].key
+                    self.selected(listing,row)
+            selector.connect("notify::selected",switch)
+            self.group(page,"Интерфейсы USB · "+value[0].parent).add(selector)
+            self.device_details(page,value[index])
+        elif isinstance(value,SavedProgram):
+            self.program_details(page,value)
         else:
-            self.link_details(page,*value)
+            self.link_details(page,value)
         container = Adw.Clamp(maximum_size=640,tightening_threshold=500,child=page)
         self.details_scroll.set_child(container)
         self.details_scroll.get_vadjustment().set_value(0)
@@ -1844,7 +2521,8 @@ class Controller:
         group.add(row)
 
     def device_details(self, page, d):
-        slots = slots_for(d,self.history,self.links)
+        related = [a for a in self.assignments.values() if d in a.related]
+        slots = [a.slot for a in related if a.active and a.matched==d]
         mark = Gtk.Image.new_from_icon_name(SYMBOLS[d.kind])
         mark.set_pixel_size(30)
         mark.add_css_class("accent")
@@ -1866,8 +2544,20 @@ class Controller:
                 hint.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
                 hint.connect("activated",lambda *_:self.folder_access(d))
                 access_group.add(hint)
-        if slots:
-            self.info(access_group,"В Wine",", ".join(slots))
+        for a in related:
+            if a.active and a.matched!=d and d.kind!="hid":
+                continue
+            title = STATES[a.state]
+            if d.kind=="hid" and a.active and a.matched!=d:
+                title = "Режим общей модели"
+            row = pref(a.slot+" · "+title,"Реестр Wine · "+a.wine_status if not a.slot.endswith(":") else a.link)
+            row.add_suffix(button("Открыть назначение",lambda s=a.slot:self.show_slot(s),"go-next-symbolic"))
+            access_group.add(row)
+        for program in matching_programs(self.programs,self.devices,{d.connection}):
+            row = pref(program.name,"Профиль программы · "+display_path(program.prefix))
+            row.add_suffix(button("Открыть профиль",lambda n=program.name:self.open_program(n),
+                                  "go-next-symbolic"))
+            access_group.add(row)
         if self.ready and d.can_bind:
             self.controls(page,d)
         if d.kind=="usb":
@@ -1881,6 +2571,8 @@ class Controller:
         if self.ready:
             page.append(button("Проверить в Wine",lambda:self.diagnose(d)))
         group = self.group(page,"Сведения")
+        self.info(group,"Интерфейс USB",d.interface)
+        self.info(group,"UUID файловой системы",d.volume_uuid,True)
         for title, val, copy in (("Идентификатор USB / HID",d.vidpid,True),
                                  ("Серийный номер USB",d.serial,True),("Производитель",d.vendor,False),
                                  ("Драйвер или формат",d.driver,False),("Подключение",d.location,False),
@@ -1899,8 +2591,8 @@ class Controller:
             page.append(label("Назначение","heading"))
         else:
             group = self.group(page,"Назначение")
-        names = [s+(" · занято" if s in self.links else "") for s in slots]
-        free = next((i for i,s in enumerate(slots) if s not in self.links),0)
+        names = [s+(" · занято" if s in self.assignments else "") for s in slots]
+        free = next((i for i,s in enumerate(slots) if s not in self.assignments),0)
         which = combo("Буква диска" if d.kind=="drive" else "Порт",names,free)
         if d.kind != "hid":
             group.add(which)
@@ -1930,23 +2622,240 @@ class Controller:
         do.set_sensitive(d.rights=="rw" or (d.kind=="drive" and d.rights=="read"))
         page.append(do)
 
-    def link_details(self,page,slot,h):
+    def add_item(self):
+        if self.mode=="programs":
+            self.add_program()
+        else:
+            self.pick_folder()
+
+    def show_programs(self):
+        self.search.set_text("")
+        self.category.set_selected(6)
+        self.split.set_show_content(False)
+
+    def add_program(self):
+        if not self.ready or self.program_error:
+            return self.error(self.program_error or self.warning or "Выбери рабочий префикс.")
+        self.choose("Выбери установленную программу",self.profile.path/"drive_c",False,self.program_form)
+
+    def program_form(self,path,old=None):
+        exe = resolved(path)
+        if not exe.is_file() or exe.suffix.lower()!=".exe":
+            return self.error("Выбери установленный файл с расширением .exe.")
+        if any(exe.is_relative_to(root) for root in ("/media","/run/media","/mnt")):
+            return self.error("Для профиля выбери установленный EXE на компьютере. Подключи съёмный том как диск.")
+        name = Gtk.Entry(text=old.name if old else exe.stem,placeholder_text="Имя профиля",max_length=100)
+        fields = box(label("Название","heading"),name,label(display_path(exe),"dim-label",True))
+        fields.append(label("Проверять перед запуском","heading"))
+        group = Adw.PreferencesGroup()
+        rows = {}
+        previous_rules = old.bindings if old else {}
+        for slot in sorted(set(previous_rules) | set(self.assignments),key=natural):
+            a = self.assignments.get(slot)
+            saved = previous_rules.get(slot)
+            live = a.item["rule"] if a and a.item and a.active else None
+            if not saved and not live:
+                continue
+            if saved and live and saved!=live:
+                row = combo(slot,["Сохранить","Заменить","Не проверять"])
+                row.set_use_markup(False)
+                row.set_subtitle(clean("Сохранено · "+rule_name(saved)+"\nСейчас · "+rule_name(live)))
+                rows[slot] = lambda r=row,s=saved,v=live:(s,v,None)[r.get_selected()]
+            else:
+                row = Adw.SwitchRow(title=slot)
+                row.set_use_markup(False)
+                desc = a.title if live else "Сохранённое требование"
+                row.set_subtitle(clean(desc+" · "+rule_name(saved or live)))
+                row.set_active(bool(saved))
+                rows[slot] = lambda r=row,v=saved or live:v if r.get_active() else None
+            group.add(row)
+        if rows:
+            area = scroll(group)
+            area.set_min_content_height(min(200,len(rows)*78))
+            fields.append(area)
+        else:
+            fields.append(label("Подтверждённых назначений пока нет.","dim-label",True))
+        fields.append(label("Без выбранных назначений проверяется только запуск программы. Устройства и права не меняются.","dim-label",True))
+        def save():
+            title = name.get_text().strip()
+            previous = old.name if old else None
+            if not title or (title!=previous and title in self.programs):
+                raise Problem("Задай уникальное имя профиля.")
+            pr = self.profile
+            rules = {s:rule for s,choice in rows.items() if (rule:=choice())}
+            program = SavedProgram(title,str(pr.path),pr.kind,pr.runner,
+                                   self.loader if pr.kind=="wine" else "",str(exe),rules)
+            def persist():
+                data = dict(self.programs)
+                if old:
+                    data.pop(old.name)
+                data[title] = program
+                save_programs(self.programs,data)
+                self.chosen["programs"] = title
+                self.show_programs()
+                self.refresh(after=lambda:self.split.set_show_content(True))
+            if old and old.bindings!=rules:
+                before = "\n".join(s+" · "+rule_name(r) for s,r in old.bindings.items()) or "нет"
+                after = "\n".join(s+" · "+rule_name(r) for s,r in rules.items()) or "нет"
+                self.dialog("Изменить проверки профиля?",f"Было · {before}\nСтанет · {after}\nПроверь выбранные приборы.",
+                            [("Сохранить",persist,False)])
+            else:
+                persist()
+        self.dialog("Профиль программы",display_path(self.profile.path),
+                    [("Сохранить",save,False)],fields)
+
+    def program_details(self,page,p):
+        page.append(label(p.name,"title-2",True))
+        group = self.group(page,"Запуск")
+        self.info(group,KINDS[p.kind],display_path(p.prefix))
+        self.info(group,"Программа",display_path(p.exe),True)
+        self.info(group,"Раннер",p.runner or p.loader or "Системный Wine")
+        current = p.prefix==str(self.profile.path) and p.kind==self.profile.kind
+        if not current:
+            def switch():
+                pr = profile_for(p.prefix,p.kind)
+                if not prefix_ok(pr.path):
+                    return self.error("Префикс профиля недоступен.")
+                self.select_profile(pr)
+                self.chosen["programs"] = p.name
+            page.append(button("Перейти к префиксу",switch,style="suggested-action"))
+        else:
+            if p.bindings:
+                checks = self.group(page,"Ожидаемые назначения")
+                for slot,rule in p.bindings.items():
+                    a = self.assignments.get(slot)
+                    issue = program_difference(slot,rule,a,self.devices)
+                    desc = rule_name(rule)
+                    if issue and a and a.item and a.item.get("rule"):
+                        desc += "\nСейчас · "+rule_name(a.item["rule"])
+                    if issue:
+                        desc += "\n"+issue
+                    row = pref(slot+" · "+("Проверь" if issue else "Прибор найден"),desc)
+                    if a:
+                        row.add_suffix(button("Открыть назначение",lambda s=slot:self.show_slot(s),
+                                              "go-next-symbolic"))
+                    checks.add(row)
+            else:
+                page.append(label("В профиле нет обязательных приборов.","dim-label",True))
+            page.append(label("Проверка не меняет назначения и права. Любая смена порта в этом префиксе касается всех его программ.","dim-label",True))
+            page.append(button("Проверить и запустить",lambda:self.run_program(p,True),style="suggested-action"))
+            page.append(button("Только проверить",lambda:self.run_program(p,False)))
+            page.append(button("Изменить профиль…",lambda:self.program_form(p.exe,p)))
+            page.append(button("Выбрать другой EXE…",lambda:self.choose("Выбери EXE",self.profile.path/"drive_c",
+                                        False,lambda path:self.program_form(path,p))))
+        def remove():
+            programs = dict(self.programs)
+            programs.pop(p.name)
+            save_programs(self.programs,programs)
+            self.refresh()
+        page.append(button("Удалить профиль…",lambda:self.dialog("Удалить профиль «"+p.name+"»?",
+                          "Назначения, EXE и префикс сохранятся.",[("Удалить",remove,True)])))
+
+    def run_program(self,program,launch):
+        m = self.manager
+        self.registry.clear()
+        self.populate()
+        def verify():
+            if load_programs().get(program.name)!=program:
+                raise Problem("Профиль уже изменился. Обнови список.")
+            with m.lock():
+                return check_program(m,program,launch)
+        def done(pair):
+            message,values = pair
+            self.refresh(values=values,after=lambda:self.note(message))
+        self.work("Проверка профиля…",verify,done)
+
+    def show_slot(self,slot):
+        self.search.set_text("")
+        self.chosen["links"] = slot
+        self.category.set_selected(5)
+        self.populate()
+        self.split.set_show_content(True)
+
+    def link_details(self,page,a):
+        slot,h = a.slot,a.item
         page.append(label(slot,"title-2",True))
         group = self.group(page,"Назначение Wine")
-        self.info(group,h["label"],h["target"],True)
-        self.info(group,"Префикс",str(self.profile.path),True)
-        if h.get("pending"):
-            status = "Прошлая операция прервалась. Можно восстановить предыдущие значения."
-        elif slot.startswith("HID "):
-            nodes = [d.path for d in self.devices if d.kind=="hid" and "HID "+d.vidpid==slot]
-            status = "HidRaw для "+slot[4:]+" · "+(", ".join(nodes) or "нет устройства")
-        elif self.links.get(slot)!=h["target"]:
-            status = "Ссылка изменилась вне диспетчера"
+        self.info(group,"Состояние",STATES[a.state])
+        if h:
+            self.info(group,"Сохранено · "+h["label"],h["target"],True)
+        if not slot.startswith("HID "):
+            self.info(group,"Ссылка dosdevices",a.link or "Отсутствует",True)
         else:
-            status = "Ссылка активна" if os.path.exists(h["target"]) else "Устройство отключено"
-        self.info(group,"Состояние",status)
-        self.info(group,"При снятии",restore_note(slot,h))
-        page.append(button("Снять назначение",lambda:self.unbind(slot,h),style="destructive-action"))
+            page.append(label("Параметр HidRaw общий для всех интерфейсов с этим VID:PID в префиксе.","dim-label",True))
+        if not slot.endswith(":"):
+            self.info(group,"Реестр Wine",a.wine_status)
+        self.info(group,"Префикс",str(self.profile.path))
+        if h and h.get("rule"):
+            rule=h["rule"]
+            self.info(group,"Ожидался прибор"," · ".join(filter(None,(
+                rule["vidpid"],rule["serial"],rule["uuid"],
+                "интерфейс "+rule["interface"] if rule["interface"] else ""))))
+        for d in a.related:
+            self.info(group,"Обнаружено · "+d.title," · ".join(filter(None,(
+                d.path,d.vidpid,d.serial,d.volume_uuid,
+                "интерфейс "+d.interface if d.interface else ""))))
+        if h and h.get("moving_to"):
+            self.info(group,"Незавершённый перенос",h["moving_to"])
+        elif h:
+            self.info(group,"При снятии",restore_note(slot,h))
+        if a.state in ("conflict","registry"):
+            page.append(label("Сравни журнал, ссылку и реестр. Закрой приложения и проверь настройки в winecfg или regedit. Внешние изменения защищены от перезаписи.","warning",True))
+        if a.state in ("changed","unverified","moved","ambiguous","legacy","unmounted"):
+            page.append(label("Перед запуском проверь путь. Открытая отдельно программа может использовать старое назначение.","warning",True))
+        if self.ready and not slot.endswith(":"):
+            page.append(button("Сверить с реестром Wine",lambda:self.verify_slot(slot)))
+        if not h:
+            page.append(label("Создано вне диспетчера. Данных для отката нет.","dim-label",True))
+            return
+        if a.state in ("legacy","unverified") and len(a.related)==1:
+            d = a.related[0]
+            if not (slot.endswith(":") and not d.mounted) or (a.state=="legacy" and d.path in self.folders):
+                page.append(button("Подтвердить прибор…",lambda:self.confirm_device(a,d)))
+        if a.state in ("active","moved") and a.matched and not slot.startswith("HID "):
+            d = a.matched
+            if any(path!=h["target"] for path in d.paths):
+                page.append(button("Изменить путь…",lambda:self.change_target(a,d)))
+        action = "Отменить перенос" if h.get("moving_to") else "Снять назначение"
+        page.append(button(action,lambda:self.unbind(slot,h),style="destructive-action"))
+
+    def confirm_device(self,a,d):
+        m = self.manager
+        def confirm():
+            self.work("Подтверждение…",lambda:m.identify(a.slot,a.item,d),
+                      lambda _:self.complete("Прибор сохранён. Параметры Wine не изменялись."))
+        self.dialog("Запомнить прибор для "+a.slot+"?",
+                    "\n".join(filter(None,(d.title,d.path,d.vidpid,d.serial,d.volume_uuid,
+                    "Сверь подключённый экземпляр. У старой записи нет подтверждения личности прибора."))),
+                    [("Запомнить",confirm,False)])
+
+    def change_target(self,a,d):
+        m = self.manager
+        paths = [p for p in d.paths if p!=a.item["target"]]
+        def move(target):
+            self.work("Изменение пути…",lambda:m.move(a.slot,a.item,d,target),
+                      lambda _:self.complete("Путь изменён. Перезапусти приложение Wine."))
+        def preview(target):
+            details = [a.slot+" · "+d.title,"Было   "+a.item["target"],"Станет   "+target,
+                       "Префикс   "+str(m.prefix),"Закрой приложения этого префикса."]
+            if "/by-path/" in target:
+                details.append("Привязка будет следовать за разъёмом и моделью.")
+            self.dialog("Подтвердить изменение?", "\n".join(details),
+                        [("Изменить",lambda:move(target),False)])
+        if len(paths)==1:
+            return preview(paths[0])
+        options = combo("Новый путь",paths)
+        self.dialog("Выбери путь для "+a.slot,actions=[
+            ("Далее",lambda:preview(paths[options.get_selected()]),False)],child=options)
+
+    def verify_slot(self,slot):
+        m = self.manager
+        hid = slot.startswith("HID ")
+        known = tuple(self.assignments)
+        self.registry.clear()
+        self.populate()
+        self.work("Проверка реестра…",lambda:m.reg.snapshot(known,[slot] if hid else [],not hid),
+                  lambda values:self.refresh(values=values,after=lambda:self.note("Данные Wine обновлены")))
 
     def rights_dialog(self,d):
         try:
@@ -2007,6 +2916,10 @@ class Controller:
             msg = f"{slot}  →  {path}\nПрефикс   {m.prefix}"
             if d.kind=="hid":
                 msg += "\nУ всех экземпляров и интерфейсов с этим VID:PID будет одна настройка WineBus."
+            if plan["rule"].get("session"):
+                msg += "\nНет устойчивого идентификатора. После переподключения или перезапуска потребуется подтверждение."
+            if plan["rule"]["mode"]=="socket":
+                msg += "\nПривязка следует за разъёмом и моделью. Другой такой же адаптер тоже подойдёт."
             if plan["link"] or plan["before"] is not None:
                 msg += "\n\nПри отмене\n"+restore_note(slot,plan)
             msg += "\n\nЗакрой приложения выбранного префикса перед изменением."
@@ -2021,19 +2934,38 @@ class Controller:
         def undo():
             self.work("Откат…",lambda:m.undo(slot,item),
                       lambda _:self.complete("Прежние настройки восстановлены"))
-        self.dialog("Снять "+slot+"?",restore_note(slot,item)+"\n\nПрефикс   "+str(m.prefix),
-                    [("Снять",undo,True)])
+        moving = item.get("moving_to")
+        title = "Отменить перенос "+slot+"?" if moving else "Снять "+slot+"?"
+        body = "Вернётся прежний путь "+item["target"] if moving else restore_note(slot,item)
+        self.dialog(title,body+"\n\nПрефикс   "+str(m.prefix),[("Восстановить" if moving else "Снять",undo,True)])
 
     def diagnose(self,d):
         m = self.manager
-        names = slots_for(d,self.history,self.links)
+        devices,history,links = self.devices,self.history,self.links
+        self.registry.clear()
+        self.populate()
         def read():
-            report = m.reg.diagnose(d,names)
-            if self.profile.kind=="flatpak":
-                result = sandbox_status(self.profile,d.paths)
-                report += "\n\nFlatpak\n"+"\n".join(p+"   ·   "+RIGHTS[r] for p,r in zip(d.paths,result))
-            return report
-        self.work("Проверяю Wine…",read,lambda result:self.report("Проверка в Wine",result))
+            hid = ["HID "+d.vidpid] if d.kind=="hid" and d.vidpid else []
+            values = m.reg.snapshot(set(history)|set(links),hid,d.kind in ("com","lpt"))
+            states = resolve_assignments(devices,history,links,values)
+            names = [s for s,a in states.items() if d in a.related]
+            report = m.reg.diagnose(d,names,values)
+            flat = None
+            if m.profile.kind=="flatpak":
+                flat = sandbox_status(m.profile,d.paths)
+                report += "\n\nFlatpak\n"+"\n".join(p+"   ·   "+RIGHTS[r] for p,r in zip(d.paths,flat))
+            return values,report,flat
+        def done(data):
+            values,report,flat = data
+            def preview():
+                if d not in self.devices:
+                    return self.note("Устройство изменилось. Повтори проверку.")
+                summary = safe_report(m.profile,d,self.assignments,flat)
+                self.dialog("Отчёт без личных данных",summary,
+                    [("Копировать",lambda:self.copy(summary),False),
+                     ("Подробно…",lambda:self.report("Данные с путями и идентификаторами",report),None)])
+            self.refresh(values=values,after=preview)
+        self.work("Проверяю Wine…",read,done)
 
     def complete(self,text):
         self.refresh()
@@ -2075,6 +3007,8 @@ class Controller:
         actual = get_loader(loader)
         self.loader = loader
         self.manager.reg.loader = loader
+        self.registry.clear()
+        self.populate()
         self.persist()
         self.note("Для обычных префиксов выбран "+actual)
 

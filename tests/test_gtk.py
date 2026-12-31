@@ -1,12 +1,13 @@
 """Interaction tests. Run from a GNOME session or under Xvfb as an ordinary user."""
 import os
 import pty
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_devices import STUB, w
 
@@ -82,7 +83,7 @@ class Window(unittest.TestCase):
 
     def find(self, name):
         parent = self.ui.win.get_visible_dialog() or self.ui.details_scroll
-        buttons = {b.get_label(): b for b in widgets(parent) if isinstance(b, w.Gtk.Button)}
+        buttons = {b.get_label() or b.get_tooltip_text(): b for b in widgets(parent) if isinstance(b, w.Gtk.Button)}
         self.assertIn(name, buttons)
         return buttons[name]
 
@@ -111,6 +112,38 @@ class Window(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.prefix/"dosdevices/com1"))
         self.assertEqual(ui.history, {})
 
+    def test_external_move_does_not_duplicate_badge(self):
+        ui = self.ui
+        a, b = pty.openpty()
+        self.addCleanup(os.close, a)
+        self.addCleanup(os.close, b)
+        first = w.replace(self.devices[0], serial="A100", vidpid="0403:6001")
+        other = w.Device("com", "Другой", os.ttyname(b), "0403:6001", "B200").checked()
+        self.devices[:] = [first, other]
+        ui.refresh()
+        self.until(lambda: not ui.busy)
+        self.click("Назначить порт")
+        self.confirm("Применить")
+        link = self.prefix/"dosdevices/com1"
+        link.unlink()
+        link.symlink_to(other.path)
+        with patch.object(ui.manager.reg, "run", side_effect=AssertionError("background Wine")) as run:
+            ui.refresh(True)
+            self.until(lambda: not ui.polling)
+            run.assert_not_called()
+        badges = [b.get_text() for b in widgets(ui.rows) if isinstance(b, w.Gtk.Label)]
+        self.assertNotIn("COM1", badges)
+        ui.category.set_selected(5)
+        self.assertEqual(ui.nshown, 1)
+        self.assertEqual(ui.assignments["COM1"].state, "conflict")
+        details = [c.get_subtitle() for c in widgets(ui.details_scroll) if isinstance(c, w.Adw.ActionRow)]
+        self.assertIn(first.path, details)
+        self.assertIn(other.path, details)
+        self.assertEqual(os.readlink(link), other.path)
+        ui.search.set_text(other.path)
+        self.until(lambda: ui.nshown == 1)
+        self.assertEqual(ui.manager.reg.read("COM1"), first.path)
+
     def test_hid_search_and_cancel(self):
         ui = self.ui
         ui.search.set_text("4444:cccc")
@@ -127,6 +160,99 @@ class Window(unittest.TestCase):
         self.click("Снять HID 1234:ABCD")
         self.confirm("Снять")
         self.assertIsNone(ui.manager.reg.read("HID 1234:ABCD"))
+
+    def test_composite_interfaces_and_search(self):
+        ui = self.ui
+        self.devices[:] = [w.replace(d,parent="2-1",vidpid="1234:ABCD",interface=str(i))
+                           for i,d in enumerate(self.devices)]
+        self.devices.append(w.replace(self.devices[1],parent="2-2",path="/dev/hidraw7"))
+        ui.refresh()
+        self.until(lambda: not ui.busy)
+        self.assertEqual(ui.nshown,2)
+        self.assertEqual(len(ui.rows.get_selected_row().obj),3)
+        self.find("Назначить порт")
+        selector = next(c for c in widgets(ui.details_scroll) if isinstance(c,w.Adw.ComboRow))
+        selector.set_selected(2)
+        self.assertFalse(self.find("Включить HidRaw").is_sensitive())
+        ui.search.set_text("hidraw0")
+        self.until(lambda: ui.nshown==1)
+        self.assertFalse(self.find("Включить HidRaw").is_sensitive())
+        ui.category.set_selected(2)
+        self.assertEqual(len(ui.rows.get_selected_row().obj),2)
+
+    def test_recent_events_notify_without_launch_or_wine(self):
+        ui = self.ui
+        self.assertFalse(ui.recent)
+        d = w.replace(self.devices[0],serial="S100",vidpid="4321:ABCD",parent="3-1")
+        name = "Приборы"
+        p = w.SavedProgram(name,str(self.prefix),"wine","",ui.loader,
+                           str(self.prefix/"drive_c/Tool.exe"),{"COM3":w.match_rule(d,d.path)})
+        w.save_programs({},{name:p})
+        self.devices.append(d)
+        ui.category.set_selected(7)
+        self.assertEqual(ui.nshown,0)
+        with patch.object(w,"start_program") as start, patch.object(w.Registry,"query") as query, \
+                patch.object(ui,"notify_program",wraps=ui.notify_program) as notify, \
+                patch.object(w,"permissions") as permissions:
+            for _ in range(5):
+                ui.queue_refresh()
+            self.until(lambda: ui.nshown==1 and not ui.polling)
+            self.assertEqual(ui.rows.get_selected_row().obj,d)
+            notify.assert_called_once_with(name)
+            self.click("Открыть профиль")
+            self.assertEqual(ui.rows.get_selected_row().obj,p)
+            ui.category.set_selected(7)
+            ui.recent[d.connection] -= 310
+            ui.poll()
+            self.until(lambda: ui.nshown==0 and not ui.polling)
+            self.devices.pop()
+            ui.refresh()
+            self.until(lambda: not ui.busy)
+            self.devices.extend([d,w.replace(d,path="/dev/ttyUSB8",parent="3-3")])
+            ui.refresh()
+            self.until(lambda: not ui.busy)
+            self.assertEqual(ui.nshown,2)
+            notify.assert_called_once_with(name)
+            start.assert_not_called()
+            query.assert_not_called()
+            permissions.assert_not_called()
+
+    def test_udev_watch_uses_glib_and_falls_back_on_disconnect(self):
+        opts = self.ui.opts
+        read,write = os.pipe()
+        self.addCleanup(os.close,read)
+        sender = os.fdopen(write,"wb",buffering=0)
+        self.addCleanup(sender.close)
+        module = Mock()
+        monitor = module.Monitor.from_netlink.return_value
+        monitor.fileno.return_value=read
+        monitor.poll.side_effect=lambda timeout:os.read(read,1)
+        with patch.dict(sys.modules,{"pyudev":module}):
+            ui = w.Controller(self.app,opts)
+        self.addCleanup(ui.win.close)
+        ui.win.present()
+        self.until(lambda: not ui.busy)
+        monitor.start.assert_called_once()
+        self.assertTrue(ui.udev_watch)
+        self.devices.pop()
+        sender.write(b"1")
+        self.until(lambda: ui.nshown==2 and not ui.polling)
+        monitor.poll.assert_called_once_with(timeout=0)
+        sender.close()
+        self.until(lambda: not ui.udev_watch)
+
+    def test_registry_cache_expires_without_wine(self):
+        ui = self.ui
+        self.click("Назначить порт")
+        self.confirm("Применить")
+        ui.verify_slot("COM1")
+        self.until(lambda: not ui.busy and ui.assignments["COM1"].checked)
+        ui.checked_at -= 61
+        with patch.object(w.Registry,"query") as query:
+            ui.poll()
+            self.until(lambda: not ui.polling)
+            self.assertFalse(ui.assignments["COM1"].checked)
+            query.assert_not_called()
 
     def test_profile_search_and_select(self):
         ui = self.ui
@@ -153,6 +279,48 @@ class Window(unittest.TestCase):
         self.assertIn("Создать", ui.win.get_visible_dialog().get_heading())
         self.confirm("Отмена")
         self.assertFalse(self.prefix.exists())
+
+    def test_program_form_and_verified_launch(self):
+        ui = self.ui
+        self.click("Назначить порт")
+        self.confirm("Применить")
+        exe = self.prefix/"drive_c/ITC.EVAC.exe"
+        exe.write_bytes(b"test")
+        ui.program_form(exe)
+        dialog = ui.win.get_visible_dialog()
+        row = next(c for c in widgets(dialog) if isinstance(c,w.Adw.SwitchRow))
+        row.set_active(True)
+        self.confirm("Сохранить")
+        profile = w.load_programs()["ITC.EVAC"]
+        self.assertEqual(list(profile.bindings),["COM1"])
+        self.assertEqual(ui.mode,"programs")
+        with patch.object(w,"start_program",return_value="test") as start:
+            self.click("Только проверить")
+            self.until(lambda: not ui.busy)
+            start.assert_not_called()
+            self.click("Проверить и запустить")
+            self.until(lambda: not ui.busy)
+            start.assert_called_once()
+        self.click("Удалить профиль…")
+        self.confirm("Удалить")
+        self.assertEqual(ui.programs,{})
+        self.assertTrue(exe.exists())
+        self.assertIn("COM1",ui.history)
+
+    def test_edit_offline_program_keeps_required_device(self):
+        ui = self.ui
+        exe = self.prefix/"drive_c/Tool.exe"
+        exe.write_bytes(b"test")
+        d = w.replace(self.devices[0],serial="S100",vidpid="4321:ABCD")
+        p = w.SavedProgram("Профиль",str(self.prefix),"wine","",ui.loader,
+                           str(exe),{"COM3":w.match_rule(d,d.path)})
+        w.save_programs({},{p.name:p})
+        ui.refresh()
+        self.until(lambda: not ui.busy)
+        ui.open_program(p.name)
+        self.click("Изменить профиль…")
+        self.confirm("Сохранить")
+        self.assertEqual(w.load_programs()[p.name],p)
 
     def test_folder_and_compact_layout(self):
         ui = self.ui
