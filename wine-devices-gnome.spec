@@ -1,6 +1,6 @@
 %global appid io.github.GeorgiRim.WineDevices
 Name:           wine-devices-gnome
-Version:        2.4.0
+Version:        2.5.0
 Release:        0.1.beta1%{?dist}
 Summary:        Device manager for Wine and Bottles on GNOME
 License:        LicenseRef-Unspecified
@@ -23,6 +23,7 @@ Requires:       acl
 Requires:       polkit
 Requires:       /usr/bin/udevadm
 Suggests:       wine
+Recommends:     winetricks
 
 %description
 Native GTK 4 and libadwaita application for managing COM and LPT ports,

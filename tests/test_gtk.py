@@ -98,6 +98,112 @@ class Window(unittest.TestCase):
         self.click(name)
         self.until(lambda: not ui.busy and not ui.modal and ui.win.get_visible_dialog() is None)
 
+    def test_components_confirm_and_restore_point(self):
+        from test_components import imports, TRICKS
+        ui = self.ui
+        (self.prefix/"dosdevices/c:").symlink_to("../drive_c")
+        (self.prefix/"system.reg").write_text("#arch=win64\n")
+        tool = self.prefix.parent/"winetricks"
+        tool.write_text(TRICKS)
+        tool.chmod(0o700)
+        exe = imports(self.prefix/"drive_c/App/Tool.exe","MSVCP100.dll")
+        with patch.dict(os.environ,PATH=str(tool.parent)+":"+os.environ["PATH"]):
+            ui.program_form(exe)
+            self.confirm("Сохранить")
+            self.click("Проверить и запустить")
+            self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None)
+            self.assertFalse(ui.sessions)
+            self.confirm("Отмена")
+            self.assertFalse(w.list_backups()[0])
+            self.assertFalse((self.prefix/"install-args").exists())
+            self.click("Найти библиотеки…")
+            self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None)
+            self.click("Скачать и установить")
+            self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None
+                       and ui.win.get_visible_dialog().get_heading()=="Установка компонентов")
+            self.assertIn("vcrun2010",(self.prefix/"install-args").read_text())
+            self.assertEqual(len(w.list_backups()[0]),1)
+            self.confirm("Закрыть")
+
+    def test_direct_launch_can_skip_installation(self):
+        from test_components import imports
+        ui = self.ui
+        (self.prefix/"system.reg").write_text("#arch=win64\n")
+        exe = imports(self.prefix/"drive_c/App/Tool.exe","MSVCR120.dll")
+        with patch.object(w,"start_program",return_value="test") as start:
+            ui.launch(str(exe))
+            self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None)
+            start.assert_not_called()
+            self.confirm("Запустить без установки")
+            start.assert_called_once_with(ui.profile,ui.loader,str(exe))
+        self.assertFalse((self.prefix/"install-args").exists())
+        self.assertFalse(w.list_backups()[0])
+
+    def test_dotnet_requires_an_explicit_choice(self):
+        from test_components import TRICKS
+        ui = self.ui
+        (self.prefix/"system.reg").write_text("#arch=win64\n")
+        tool = self.prefix.parent/"winetricks"
+        tool.write_text(TRICKS)
+        tool.chmod(0o700)
+        exe = write_pe(self.prefix/"drive_c/App/ITC.EVAC.exe",cor=1)
+        exe.with_suffix(".exe.config").write_text(
+            '<configuration><startup><supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.5"/></startup></configuration>')
+        with patch.dict(os.environ,PATH=str(tool.parent)+":"+os.environ["PATH"]):
+            ui.program_form(exe)
+            self.confirm("Сохранить")
+            self.click("Проверить и запустить")
+            self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None)
+            dlg = ui.win.get_visible_dialog()
+            switch = next(c for c in widgets(dlg) if isinstance(c,w.Adw.SwitchRow))
+            self.assertFalse(switch.get_active())
+            self.assertFalse(self.find("Скачать и установить").is_sensitive())
+            switch.set_active(True)
+            self.assertTrue(self.find("Скачать и установить").is_sensitive())
+            self.confirm("Отмена")
+            self.assertFalse((self.prefix/"install-args").exists())
+            self.assertFalse(ui.sessions)
+
+    def test_backup_creation_comparison_and_restore(self):
+        ui = self.ui
+        reg = self.prefix/"user.reg"
+        reg.write_text('[Software\\\\Wine\\\\AppDefaults\\\\ITC.EVAC.exe]\n"Version"="win2k3"\n')
+        ui.win.lookup_action("cmd19").activate(None)
+        self.until(lambda: ui.mode=="backups" and not ui.busy)
+        self.click("Создать резервную копию…")
+        self.confirm("Отмена")
+        self.assertEqual(w.list_backups(),([],0))
+        self.click("Создать резервную копию…")
+        self.confirm("Создать")
+        self.until(lambda: len(ui.backups)==1 and not ui.busy)
+        reg.write_text(reg.read_text().replace("win2k3","win10"))
+        self.click("Сравнить настройки")
+        self.until(lambda: not ui.busy and ui.comparison)
+        self.assertIn(("itc.evac.exe · Windows","win2k3","win10"),ui.comparison[2])
+        self.click("Восстановить в новую папку…")
+        self.confirm("Отмена")
+        dest=self.prefix.parent/"new copy"
+        self.click("Восстановить в новую папку…")
+        entry=next(c for c in widgets(ui.win.get_visible_dialog()) if isinstance(c,w.Gtk.Entry))
+        entry.set_text(str(dest))
+        self.click("Восстановить")
+        self.until(lambda: not ui.busy and ui.modal and ui.win.get_visible_dialog() is not None
+                   and ui.win.get_visible_dialog().get_heading()=="Префикс восстановлен")
+        self.assertIn("win2k3",(dest/"user.reg").read_text())
+        self.assertIn("win10",reg.read_text())
+        self.confirm("Открыть копию")
+        self.assertEqual(ui.profile.path,dest)
+        self.assertFalse(ui.sessions)
+        ui.show_backups()
+        self.until(lambda: not ui.busy)
+        self.click("Удалить копию…")
+        self.confirm("Отмена")
+        self.assertEqual(len(w.list_backups()[0]),1)
+        self.click("Удалить копию…")
+        self.confirm("Удалить копию")
+        self.assertFalse(w.list_backups()[0])
+        self.assertTrue(dest.exists() and self.prefix.exists())
+
     def test_port_unplug_and_restore(self):
         ui = self.ui
         self.click("Назначить порт")

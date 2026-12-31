@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, asdict, replace
 import fcntl
 import grp
@@ -22,13 +22,14 @@ import stat
 import struct
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
 
 TITLE = "Диспетчер устройств Wine"
-VERSION = "2.4.0-beta.1"
+VERSION = "2.5.0-beta.1"
 SESSION = os.urandom(12).hex()
 APP = "wine-devices-gnome"
 APP_ID = "io.github.GeorgiRim.WineDevices"
@@ -1452,7 +1453,7 @@ def fedora_dependencies(opts):
         return
     if not fedora or not sys.stdin.isatty() or Path("/run/ostree-booted").exists():
         return
-    packages=["python3-gobject","python3-pyudev","gtk4","libadwaita","polkit","acl"]
+    packages=["python3-gobject","python3-pyudev","gtk4","libadwaita","polkit","acl","winetricks"]
     if not (opts.wine or shutil.which("wine") or shutil.which("wine64") or
             any(p.kind in ("native","flatpak") for p in profiles())):
         packages.append("wine")
@@ -1460,7 +1461,7 @@ def fedora_dependencies(opts):
         return
     missing=[p for p in packages if sp.run(["/usr/bin/rpm","-q","--quiet",p]).returncode]
     if missing:
-        print("Для запуска нужны пакеты Fedora — "+", ".join(missing)+".")
+        print("Пакеты Fedora для диспетчера и его функций — "+", ".join(missing)+".")
         print("Проверь список пакетов в DNF перед подтверждением.",flush=True)
         if sp.run(["/usr/bin/sudo","/usr/bin/dnf","install",*missing],cwd="/").returncode:
             sys.exit("Установка зависимостей не завершена. Ярлык не создан.")
@@ -1496,7 +1497,15 @@ def cli():
     parser.add_argument("--prefix",default="",help="путь к префиксу Wine")
     parser.add_argument("--wine",default="",help="путь к файлу wine")
     parser.add_argument("--list",action="store_true",help="вывести локальные устройства в JSON и выйти")
-    parser.add_argument("--probe",nargs="+",metavar="ИМЯ",
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--dependencies",metavar="EXE",help="проверить библиотеки EXE без установки в --prefix")
+    operation.add_argument("--backups",action="store_true",help="список локальных резервных копий")
+    operation.add_argument("--backup",metavar="ИМЯ",help="сохранить названную копию --prefix после закрытия Wine")
+    operation.add_argument("--compare",metavar="ID",help="сравнить настройки копии с --prefix")
+    operation.add_argument("--restore",metavar="ID",help="восстановить в новую папку --to")
+    parser.add_argument("--to",metavar="ПУТЬ",help="полный путь новой папки для восстановления")
+    parser.add_argument("--copy-profiles",action="store_true",help="добавить отдельные профили для восстановленных EXE")
+    operation.add_argument("--probe",nargs="+",metavar="ИМЯ",
                         help="проверить через Windows API в --prefix, например COM3 P: HID:1234:ABCD")
     parser.add_argument("--install",action="store_true",help="проверить зависимости Fedora через DNF, создать ярлык и запустить программу")
     parser.add_argument("--version",action="version",version=VERSION)
@@ -1506,6 +1515,8 @@ def cli():
     parser.add_argument("--self-test", action="store_true", help="проверить логику во временной папке")
     parser.add_argument("--smoke-test", action="store_true", help="открыть настоящее окно на несколько секунд")
     args=parser.parse_args()
+    if (args.to is not None or args.copy_profiles) and not args.restore:
+        parser.error("--to и --copy-profiles используются с --restore")
     if args.self_test:
         sys.exit(run_tests(args.smoke_test))
     if args.prefixes:
@@ -1521,11 +1532,12 @@ def cli():
 FILTERS = (("all","Все устройства"), ("com","COM и LPT"), ("hid","HID"),
            ("usb","Другие USB"), ("drive","Диски и папки"), ("links","Назначения"),
            ("programs","Профили программ"), ("recent","Недавно подключённые"),
-           ("runs","Журнал запусков"))
+           ("runs","Журнал запусков"),("backups","Резервные копии"))
 SYMBOLS = {"com":"network-wired-symbolic", "lpt":"printer-symbolic",
            "drive":"drive-removable-media-symbolic", "hid":"input-gaming-symbolic",
            "usb":"drive-harddisk-usb-symbolic", "links":"insert-link-symbolic",
-           "programs":"application-x-executable-symbolic","runs":"document-open-recent-symbolic"}
+           "programs":"application-x-executable-symbolic","runs":"document-open-recent-symbolic",
+           "backups":"drive-harddisk-symbolic"}
 
 
 def config_file():
@@ -1566,7 +1578,7 @@ def read_small(path, limit):
     return data
 
 
-def pe_header(path):
+def pe_header(path,imports=None):
     """Только заголовки и флаги CLI. Не загружаем код и не исполняем импорты."""
     if not path.is_file():
         raise ValueError()
@@ -1601,6 +1613,36 @@ def pe_header(path):
         if hsize < directory:
             raise ValueError()
         sections = read(opt + hsize, count * 40)
+        if imports is not None:
+            def at(rva,n):
+                for off in range(0,len(sections),40):
+                    base,length,start = struct.unpack_from("<III",sections,off+12)
+                    if base<=rva and rva-base+n<=length:
+                        return start+rva-base,length-(rva-base)
+                raise ValueError("Недопустимый RVA таблицы импорта.")
+
+            # Standard and delay-load descriptors. Read names without mapping
+            # executable code. Every read is bounded by the section and file.
+            for index,width in ((1,20),(13,32)):
+                if u32(opt+directory-4)<=index or hsize<directory+(index+1)*8:
+                    continue
+                addr,length = struct.unpack("<II",read(opt+directory+8*index,8))
+                if not addr:
+                    continue
+                start,available = at(addr,width)
+                for i in range(min(512,min(length,available)//width)):
+                    record = read(start+i*width,width)
+                    if not any(record):
+                        break
+                    name = struct.unpack_from("<I",record,12 if index==1 else 4)[0]
+                    if index==13 and not record[0]&1:
+                        base = u32(opt+28) if magic==0x10b else struct.unpack("<Q",read(opt+24,8))[0]
+                        name -= base
+                    pos,maximum = at(name,1)
+                    raw = read(pos,min(256,maximum,size-pos))
+                    dll,zero,_ = raw.partition(b"\0")
+                    if zero and re.fullmatch(rb"[A-Za-z0-9._+-]{1,120}\.dll",dll,re.I):
+                        imports.add(dll.decode("ascii").lower())
         machine_name = {0x14c:"I386", 0x8664:"AMD64", 0xaa64:"ARM64"}.get(machine,hex(machine))
         result = ("PE32" if directory == 96 else "PE32+") + " / " + machine_name
         if u32(opt+directory-4) > 14:
@@ -2252,10 +2294,14 @@ def start_program(pr, loader, program, *, trace=False, save=False, inspected=Non
     cmd = invocation(pr,loader,program,cwd=cwd,debug=debug)
     env = Registry(pr.path,loader,pr).env()
     env["WINEDEBUG"] = debug
+    origin = (pr,loader,str(program),file_stamp(program)) if local else None
     proc = sp.Popen(cmd,cwd="/" if pr.kind=="flatpak" else cwd,env=env,stdin=sp.DEVNULL,
                     stdout=sp.PIPE if trace else sp.DEVNULL,stderr=sp.STDOUT if trace else sp.PIPE,
                     start_new_session=True)
-    return Launch(proc,program,pr.kind,inspected,trace,save)
+    session = Launch(proc,program,pr.kind,inspected,trace,save)
+    session.prefix = pr.path
+    session.origin = origin
+    return session
 
 
 @dataclass(frozen=True)
@@ -2328,6 +2374,828 @@ def save_programs(expected, programs):
         new_file(path,data)
     finally:
         os.close(fd)
+
+
+# Local backups never launch Wine. A completed directory contains just a manifest
+# and a compressed tar. Device links are inert archive entries, never directories.
+BACKUP_ID = r"[0-9a-f]{24}"
+MANIFEST_LIMIT = 4*1024*1024
+BLOCK = 1024*1024
+
+
+def backup_home():
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share")
+    return data.expanduser().absolute()/APP/"backups"
+
+
+def private_dir(path):
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode & 0o077:
+        raise Problem(f"Нужен личный каталог с правами 0700 без символической ссылки · {path}")
+
+
+def backup_file(path):
+    fd = os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode & 0o077:
+        os.close(fd)
+        raise Problem("Проверь владельца и права файлов резервной копии.")
+    return os.fdopen(fd,"rb")
+
+
+def publish_new(source,destination):
+    # Linux RENAME_NOREPLACE prevents even an empty directory created between
+    # confirmation and publication from being overwritten.
+    import ctypes
+    rename = getattr(ctypes.CDLL(None,use_errno=True),"renameat2",None)
+    if not rename:
+        raise Problem("Система не поддерживает безопасное переименование без перезаписи.")
+    if rename(-100,os.fsencode(source),-100,os.fsencode(destination),1):
+        err = ctypes.get_errno()
+        raise OSError(err,os.strerror(err),str(destination))
+
+
+def byte_size(size):
+    for unit in ("Б","КиБ","МиБ","ГиБ","ТиБ"):
+        if size<1024 or unit=="ТиБ":
+            return f"{size:.1f} {unit}" if unit!="Б" else f"{size} Б"
+        size /= 1024
+
+
+class BackupProgress:
+    def __init__(self):
+        self.cancel = threading.Event()
+        self.transition = threading.Lock()
+        self.installing = False
+        self.status = ("Подготовка…",0,0)
+
+    def request_cancel(self):
+        with self.transition:
+            if not self.installing:
+                self.cancel.set()
+
+    def start_installer(self,selected):
+        # A click during the final verification must either cancel the job or
+        # arrive after the handoff. Never interrupt a running Windows installer.
+        with self.transition:
+            self.update("Winetricks · "+", ".join(selected))
+            self.installing = True
+
+    def update(self,stage,done=0,total=0):
+        if self.cancel.is_set():
+            raise Problem("Операция отменена. Исходный префикс сохранён.")
+        self.status = stage,done,total
+
+
+def stream_hash(stream,progress=None,total=0):
+    sha = hashlib.sha256()
+    size = 0
+    while part:=stream.read(BLOCK):
+        sha.update(part)
+        size += len(part)
+        if progress:
+            progress.update("Проверяю SHA-256",size,total)
+    return sha.hexdigest()
+
+
+def wine_running(prefix):
+    """Best effort, including Wine started outside this application."""
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal() or int(process.name)==os.getpid():
+            continue
+        try:
+            if process.stat().st_uid!=os.getuid():
+                continue
+            comm = (process/"comm").read_text(errors="replace").strip().lower()
+            exe = Path(os.readlink(process/"exe")).name.lower()
+            if not (exe.startswith(("wine","wineserver")) or comm.endswith(".exe")
+                    or comm.startswith("wineserver")):
+                continue
+            with (process/"environ").open("rb") as f:
+                names = f.read(2*1024*1024).split(b"\0")
+            var = next((v[11:] for v in names if v.startswith(b"WINEPREFIX=")),b"")
+            if resolved(os.fsdecode(var) if var else Path.home()/".wine")==prefix:
+                return True
+        except (OSError,ValueError):
+            continue
+    return False
+
+
+def check_backup_source(m):
+    m.check()
+    p = m.prefix
+    if not (p/"system.reg").is_file() or any((p/f).is_symlink() for f in ("drive_c","system.reg","user.reg","userdef.reg")):
+        raise Problem("Для копирования нужны собственные drive_c и файлы реестра без внешних ссылок.")
+    if wine_running(p):
+        raise Problem("Этот префикс используется. Закрой программы и дождись выхода Wine.")
+    for line in MOUNTS.read_bytes().splitlines():
+        fields = line.split()
+        if len(fields)>4:
+            mount = re.sub(rb"\\([0-7]{3})",lambda v:bytes([int(v[1],8)]),fields[4])
+            if p in Path(os.fsdecode(mount)).parents:
+                raise Problem("Внутри префикса есть точка монтирования. Отключи её перед копированием.")
+
+
+def backup_settings(manager):
+    """Read only a short list of compatibility settings. No reg.exe, no loader."""
+    p,pr = manager.prefix,manager.profile
+    out = {"Среда":KINDS[pr.kind],"Раннер":pr.runner or "Wine"}
+    try:
+        loader = get_loader(manager.reg.loader) if pr.kind=="wine" else runner_path(pr)
+        out["Загрузчик"] = loader
+        exe = resolved(loader)
+        if exe.is_file() and exe.stat().st_size<=128*1024*1024:
+            with exe.open("rb") as file:
+                out["Загрузчик · SHA-256"] = stream_hash(file)
+        if pr.kind=="wine" and Path("/usr/bin/rpm").is_file():
+            rpm = sp.run(["/usr/bin/rpm","-qf","--qf","%{NAME} %{VERSION}-%{RELEASE}",str(exe)],
+                         stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=5)
+            if rpm.returncode==0:
+                out["Пакет Wine"] = rpm.stdout.decode("utf-8","replace")[:200]
+    except (OSError,Problem,sp.TimeoutExpired):
+        out.setdefault("Загрузчик",manager.reg.loader or "Недоступен")
+    net = r"microsoft\net framework setup\ndp\v4\full"
+    branches = {"software\\"+net:".NET v4 Full","software\\wow6432node\\"+net:".NET v4 Full · Wow6432Node"}
+    for leaf in ("system.reg","user.reg"):
+        reg = p/leaf
+        if not os.path.lexists(reg):
+            continue
+        if reg.is_symlink() or not reg.is_file() or reg.stat().st_size>128*1024*1024:
+            raise Problem("Не удалось безопасно прочитать "+leaf)
+        section = ""
+        with reg.open(encoding="utf-8",errors="replace") as stream:
+            for line in stream:
+                if line.startswith("#arch=") and leaf=="system.reg":
+                    out["Архитектура"] = line[6:].strip()
+                if line.startswith("["):
+                    section = line[1:].partition("]")[0].replace("\\\\","\\").lower()
+                    continue
+                if not line.startswith('"'):
+                    continue
+                pair = re.fullmatch(r'"([^"]{1,256})"=(?:"(.*)"|dword:([0-9a-fA-F]{8}))',line.strip())
+                if not pair:
+                    continue
+                key = pair[1].lower()
+                value = pair[2] if pair[3] is None else str(int(pair[3],16))
+                label = ""
+                if leaf=="system.reg":
+                    if section in branches and key in ("install","version","release"):
+                        label = branches[section]+" · "+key.capitalize()
+                    elif section==r"software\wine\ports" and re.fullmatch(r"(com|lpt)\d+",key):
+                        label = "Порты Wine · "+key.upper()
+                    elif re.fullmatch(r"system\\(?:currentcontrolset|controlset001)\\services\\winebus(?:\\devices\\[0-9a-f]{4}/[0-9a-f]{4})?",section) and key in ("hidraw","disablehidraw"):
+                        label = "WineBus · "+section.rsplit("\\",1)[-1]+" · "+key
+                else:
+                    app = re.fullmatch(r"software\\wine(?:\\appdefaults\\([^\\]+\.exe))?(\\dlloverrides)?",section)
+                    if app and (app[2] or key=="version"):
+                        label = (app[1] or "Весь префикс")+" · "+(("DLL · "+key) if app[2] else "Windows")
+                if label:
+                    out[label] = value[:2048]
+    for slot in (p/"dosdevices").iterdir():
+        if slot.is_symlink() and re.fullmatch(r"(?:[a-z]::?|(?:com|lpt)[1-9]\d{0,2})",slot.name,re.I):
+            out["Ссылка · "+slot.name.upper()] = os.readlink(slot)
+    log = p/"winetricks.log"
+    if not log.is_symlink() and log.is_file() and log.stat().st_size<=1024*1024:
+        verbs = set(log.read_text(errors="replace").splitlines())
+        out["Winetricks"] = ", ".join(sorted(v for v in verbs if re.fullmatch(r"[\w.-]+",v)))[:4096]
+    return out
+
+
+@dataclass(frozen=True)
+class Backup:
+    key: str
+    name: str
+    created: int
+    source: str
+    kind: str
+    settings: dict
+    profiles: list
+    size: int
+    count: int
+    packed: int
+    digest: str
+    format: int = 1
+    nonce: str = ""
+
+    @property
+    def date(self):
+        return time.strftime("%d.%m.%Y · %H:%M",time.localtime(self.created))
+
+    @property
+    def folder(self):
+        return backup_home()/self.key
+
+    def summary(self):
+        return dict(id=self.key,name=self.name,source=self.source,kind=self.kind,
+                    created=self.created,bytes=self.packed,profiles=len(self.profiles))
+
+
+def load_backup(key):
+    if not isinstance(key,str) or not re.fullmatch(BACKUP_ID,key):
+        raise Problem("Недопустимый номер резервной копии.")
+    folder = backup_home()/key
+    private_dir(folder.parent)
+    private_dir(folder)
+    with backup_file(folder/"info.json") as f:
+        raw = f.read(MANIFEST_LIMIT+1)
+    try:
+        if len(raw)>MANIFEST_LIMIT or hashlib.sha256(raw).hexdigest()[:24]!=key:
+            raise ValueError()
+        item = Backup(key=key,**json.loads(raw))
+        if (item.format!=1 or item.kind not in ("wine","native","flatpak") or
+                not isinstance(item.name,str) or not item.name.strip() or len(item.name)>90 or
+                not isinstance(item.source,str) or not Path(item.source).is_absolute() or
+                not isinstance(item.settings,dict) or not isinstance(item.profiles,list) or
+                not all(isinstance(k,str) and isinstance(v,str) for k,v in item.settings.items()) or
+                not all(type(v) is int and 0<=v<2**60 for v in (item.size,item.count,item.packed,item.created)) or
+                item.created>=32503680000 or not re.fullmatch("[0-9a-f]{64}",item.digest)):
+            raise ValueError()
+        for row in item.profiles:
+            program = SavedProgram(**row)
+            program.validate()
+            if program.prefix!=item.source or program.kind!=item.kind:
+                raise ValueError()
+        with backup_file(folder/"prefix.tar.gz") as f:
+            if os.fstat(f.fileno()).st_size!=item.packed:
+                raise ValueError()
+        return item
+    except (TypeError,ValueError,RecursionError) as exc:
+        raise Problem("Метаданные или размер резервной копии не совпадают. Восстановление отменено.") from exc
+
+
+def list_backups():
+    root = backup_home()
+    if not os.path.lexists(root):
+        return [],0
+    private_dir(root)
+    rows,broken = [],0
+    for folder in root.iterdir():
+        if re.fullmatch(BACKUP_ID,folder.name):
+            try:
+                rows.append(load_backup(folder.name))
+            except (OSError,Problem):
+                broken += 1
+    return sorted(rows,key=lambda b:(b.created,b.key),reverse=True),broken
+
+
+def remove_backup(backup):
+    if backup!=load_backup(backup.key):
+        raise Problem("Список копий изменился. Обнови окно.")
+    if set(p.name for p in backup.folder.iterdir())!={"prefix.tar.gz","info.json"}:
+        raise Problem("В папке копии есть другие файлы. Удаление отменено.")
+    # Only the two explicitly owned files, never a recursive removal.
+    for name in ("prefix.tar.gz","info.json"):
+        (backup.folder/name).unlink()
+    backup.folder.rmdir()
+
+
+def compare_backup(backup,manager):
+    manager.check()
+    current = backup_settings(manager)
+    return [(key,backup.settings.get(key),current.get(key))
+            for key in sorted(backup.settings.keys()|current.keys(),key=natural)
+            if backup.settings.get(key)!=current.get(key)]
+
+
+def walk_prefix(prefix,progress,visit=None):
+    """All traversal is relative to open directory handles, including regular files."""
+    result = {}
+    root_dev = prefix.stat().st_dev
+    def walk(fd,parent):
+        for name in sorted(os.listdir(fd)):
+            if progress.cancel.is_set():
+                raise Problem("Операция отменена.")
+            st = os.stat(name,dir_fd=fd,follow_symlinks=False)
+            path = parent+name
+            if st.st_dev!=root_dev:
+                raise Problem("Внутри префикса есть другой том. Копирование остановлено.")
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise Problem("Специальный файл в префиксе · "+path+". Закрой Wine и проверь папку.")
+            result[path] = (st.st_mode,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+            if visit:
+                visit(fd,name,path,st)
+            if stat.S_ISDIR(st.st_mode):
+                sub = os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+                try:
+                    if not os.path.samestat(os.fstat(sub),st):
+                        raise Problem("Папка префикса изменилась во время копирования.")
+                    walk(sub,path+"/")
+                finally:
+                    os.close(sub)
+    root = os.open(prefix,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        walk(root,"")
+    finally:
+        os.close(root)
+    return result
+
+
+def create_backup(manager,name,progress=None,*,locked=False):
+    progress = progress or BackupProgress()
+    name = name.strip()
+    if not name or len(name)>90 or not name.isprintable():
+        raise Problem("Задай название резервной копии длиной до 90 символов.")
+    p,root = manager.prefix,backup_home()
+    if resolved(root).is_relative_to(p) or p.is_relative_to(resolved(root)):
+        raise Problem("Хранилище и исходный префикс должны находиться в разных папках.")
+    with nullcontext() if locked else manager.lock():
+        check_backup_source(manager)
+        progress.update("Считаю объём…")
+        before = walk_prefix(p,progress)
+        size = sum(v[2] for v in before.values() if stat.S_ISREG(v[0]))
+        config = backup_settings(manager)
+        programs = [asdict(v) for v in load_programs().values()
+                    if v.prefix==str(p) and v.kind==manager.profile.kind]
+        root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        private_dir(root)
+        done = 0
+
+        class Reader:
+            def read(self,length):
+                nonlocal done
+                chunk = self.file.read(length)
+                done += len(chunk)
+                progress.update("Сжимаю префикс",done,size)
+                return chunk
+
+        def write(fd,leaf,path,st):
+            entry = tarfile.TarInfo(path)
+            entry.mode = stat.S_IMODE(st.st_mode)&0o777
+            entry.mtime = st.st_mtime
+            if stat.S_ISDIR(st.st_mode):
+                entry.type = tarfile.DIRTYPE
+            elif stat.S_ISLNK(st.st_mode):
+                entry.type = tarfile.SYMTYPE
+                entry.linkname = os.readlink(leaf,dir_fd=fd)
+            else:
+                number = os.open(leaf,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+                with os.fdopen(number,"rb") as f:
+                    if not os.path.samestat(st,os.fstat(number)):
+                        raise Problem("Файл префикса изменился. Повтори копирование.")
+                    entry.size = st.st_size
+                    reader = Reader()
+                    reader.file = f
+                    tar.addfile(entry,reader)
+                    return
+            tar.addfile(entry)
+
+        with tempfile.TemporaryDirectory(prefix=".saving-",dir=root) as tmp:
+            stage = Path(tmp)/"snapshot"
+            stage.mkdir(mode=0o700)
+            with (stage/"prefix.tar.gz").open("x+b") as output:
+                os.fchmod(output.fileno(),0o600)
+                with tarfile.open(fileobj=output,mode="w:gz",compresslevel=1,
+                                  format=tarfile.PAX_FORMAT,copybufsize=BLOCK) as tar:
+                    copied = walk_prefix(p,progress,write)
+                output.flush()
+                os.fsync(output.fileno())
+                packed = output.tell()
+                output.seek(0)
+                digest = stream_hash(output,progress,packed)
+            check_backup_source(manager)
+            if before!=copied or before!=walk_prefix(p,progress) or done!=size:
+                raise Problem("Префикс изменился. Закрой программы и создай копию заново.")
+            info = Backup("",name,int(time.time()),str(p),manager.profile.kind,config,programs,
+                          size,len(before),packed,digest,nonce=os.urandom(8).hex())
+            data = asdict(info)
+            del data["key"]
+            raw = json.dumps(data,sort_keys=True).encode()
+            if len(raw)>MANIFEST_LIMIT:
+                raise Problem("Слишком большой список настроек префикса.")
+            new_file(stage/"info.json",raw)
+            key = hashlib.sha256(raw).hexdigest()[:24]
+            progress.update("Сохраняю копию…")
+            publish_new(stage,root/key)
+        return load_backup(key)
+
+
+def restore_default(backup):
+    old = Path(backup.source)
+    parent = old.parent if old.parent.is_dir() else Path.home()
+    base = old.name
+    if backup.kind in ("native","flatpak"):
+        # Don't register a second bottle with the same name or internal ID.
+        parent = next((base for kind,base in bottle_roots() if kind==backup.kind and base.is_dir()),Path.home())
+        base = "wine-"+base
+    return parent/(base+"-restored-"+time.strftime("%Y%m%d-%H%M%S"))
+
+
+def rebase_path(value,old,new):
+    if not value or not isinstance(value,str) or not os.path.isabs(value):
+        return value
+    path = Path(os.path.normpath(value))
+    return str(new/path.relative_to(old)) if path.is_relative_to(old) else value
+
+
+def rebase_link(target,relative,old,new):
+    if os.path.isabs(target):
+        return rebase_path(target,old,new)
+    absolute = Path(os.path.normpath(old/relative.parent/target))
+    if absolute.is_relative_to(old):
+        return target
+    # Relative external links must continue to refer to the same external target.
+    return str(absolute)
+
+
+def rebase_journal(root,old,new):
+    journal = root/".wine-devices-v1.json"
+    if not os.path.lexists(journal):
+        return
+    if journal.is_symlink() or not journal.is_file():
+        raise Problem("Журнал назначений в архиве не является обычным файлом.")
+    history = Manager(root).history()
+    changed = False
+    for item in history.values():
+        for data,keys in ((item,("path","target","before","after","link","moving_to")),
+                          (item.get("rule",{}),("path",))):
+            for key in keys:
+                if key in data:
+                    updated = rebase_path(data[key],old,new)
+                    if updated!=data[key]:
+                        data[key] = updated
+                        changed = True
+    if changed:
+        new_file(journal,json.dumps(history,ensure_ascii=True,indent=2).encode())
+
+
+def unpack_prefix(stream,backup,stage,dest,progress):
+    # No extractall. Only directories that we created can become parents.
+    # Links, including dosdevices/z: -> /, are installed last.
+    dirs = {Path(".")}
+    seen,links,attributes = set(),[],[]
+    done = 0
+    source = Path(backup.source)
+    with tarfile.open(fileobj=stream,mode="r|gz") as archive:
+        for entry in archive:
+            progress.update("Восстанавливаю файлы",done,backup.size)
+            rel = Path(entry.name)
+            if (not rel.parts or rel.is_absolute() or ".." in rel.parts or rel in seen
+                    or rel.parent not in dirs or len(seen)>=backup.count or entry.size<0
+                    or done+entry.size>backup.size or "\0" in entry.name):
+                raise Problem("Небезопасный путь или размер файла в резервной копии.")
+            seen.add(rel)
+            path = stage/rel
+            if entry.isdir():
+                path.mkdir(mode=0o700)
+                dirs.add(rel)
+                attributes.append((path,entry))
+            elif entry.issym():
+                links.append((path,rebase_link(entry.linkname,rel,source,dest)))
+            elif entry.type in (tarfile.REGTYPE,tarfile.AREGTYPE) and not entry.issparse():
+                with archive.extractfile(entry) as src, path.open("xb") as dst:
+                    while chunk:=src.read(BLOCK):
+                        dst.write(chunk)
+                        done += len(chunk)
+                        progress.update("Восстанавливаю файлы",done,backup.size)
+                    dst.flush()
+                    os.fchmod(dst.fileno(),entry.mode&0o777)
+                os.utime(path,(entry.mtime,entry.mtime))
+            else:
+                raise Problem("В архиве есть недопустимый тип файла.")
+    if (done!=backup.size or len(seen)!=backup.count or not {Path("drive_c"),Path("dosdevices")}<=dirs
+            or not (stage/"system.reg").is_file() or (stage/"dosdevices/c:").is_file()):
+        raise Problem("Архив не содержит целый префикс Wine.")
+    for path,target in links:
+        if path.parent==stage and path.name in ("user.reg","system.reg","userdef.reg","bottle.yml","bottle.yaml",
+                                                ".wine-devices-v1.json"):
+            raise Problem("Служебный файл префикса оказался ссылкой.")
+        path.symlink_to(target)
+    rebase_journal(stage,source,dest)
+    for path,entry in reversed(attributes):
+        os.chmod(path,entry.mode&0o777|0o700)
+        os.utime(path,(entry.mtime,entry.mtime))
+
+
+def restore_backup(backup,destination,progress=None):
+    progress = progress or BackupProgress()
+    if backup!=load_backup(backup.key):
+        raise Problem("Список копий изменился. Обнови окно.")
+    dest = Path(destination).expanduser()
+    if not dest.is_absolute() or not dest.name or ".." in dest.parts or not dest.parent.is_dir():
+        raise Problem("Задай полное имя новой папки в существующем каталоге.")
+    dest = dest.parent.resolve(strict=True)/dest.name
+    old = Path(backup.source)
+    if os.path.lexists(dest) or dest.is_relative_to(old) or old.is_relative_to(dest):
+        raise Problem("Выбери другую, ещё не существующую папку вне исходного префикса.")
+    if dest.is_relative_to(resolved(backup_home())) or any(prefix_ok(p) for p in dest.parents):
+        raise Problem("Выбери папку вне хранилища и других префиксов.")
+    if any(dest.is_relative_to(resolved(base/"bottles")) for _,base in bottle_roots()):
+        raise Problem("Выбери папку вне каталога Bottles, чтобы не создать дубликат бутылки.")
+    if shutil.disk_usage(dest.parent).free<backup.size:
+        raise Problem("Для восстановления нужно как минимум "+byte_size(backup.size)+" свободного места.")
+    with backup_file(backup.folder/"prefix.tar.gz") as stream:
+        if stream_hash(stream,progress,backup.packed)!=backup.digest:
+            raise Problem("Контрольная сумма SHA-256 не совпадает. Копия повреждена.")
+        stream.seek(0)
+        with tempfile.TemporaryDirectory(prefix=".restoring-",dir=dest.parent) as tmp:
+            stage = Path(tmp)/"prefix"
+            stage.mkdir(mode=0o700)
+            try:
+                unpack_prefix(stream,backup,stage,dest,progress)
+            except (tarfile.TarError,EOFError,OverflowError,ValueError) as exc:
+                raise Problem("Не удалось прочитать архив префикса.") from exc
+            progress.update("Сохраняю восстановленный префикс…")
+            publish_new(stage,dest)
+    return dest
+
+
+def copy_backup_programs(backup,dest):
+    """An explicit separate action after restore. Never replace a saved program."""
+    profiles = load_programs()
+    updated = dict(profiles)
+    old = Path(backup.source)
+    restored = profile_for(dest,backup.kind)
+    if not prefix_ok(dest) or dest==old:
+        raise Problem("Не найден восстановленный префикс.")
+    for saved in backup.profiles:
+        program = SavedProgram(**saved)
+        exe = Path(program.exe)
+        if not exe.is_relative_to(old) or ".." in exe.parts:
+            continue
+        target = dest/exe.relative_to(old)
+        if not target.is_file() or resolved(target)!=target:
+            continue
+        bindings = {s:dict(rule,path=rebase_path(rule["path"],old,dest)) for s,rule in program.bindings.items()}
+        base = program.name[:70]+" · копия"
+        name = base
+        index = 1
+        while name in updated:
+            index += 1
+            name = base+" "+str(index)
+        updated[name] = replace(program,name=name,prefix=str(dest),exe=str(target),
+                                runner=restored.runner,bindings=bindings)
+    if updated!=profiles:
+        save_programs(profiles,updated)
+    return len(updated)-len(profiles)
+
+
+def backup_cli(opts):
+    if opts.backups:
+        items,damaged = list_backups()
+        data = {"backups":[b.summary() for b in items],"damaged":damaged}
+    elif opts.restore:
+        if not opts.to:
+            raise Problem("Укажи новый каталог через --to.")
+        saved = load_backup(opts.restore)
+        dest = restore_backup(saved,opts.to)
+        data = {"restored":str(dest),"profiles_available":len(saved.profiles)}
+        if opts.copy_profiles:
+            data["profiles_added"] = copy_backup_programs(saved,dest)
+    else:
+        if not opts.prefix:
+            raise Problem("Укажи префикс через --prefix.")
+        pr = profile_for(opts.prefix,opts.bottles or "auto")
+        manager = Manager(pr.path,opts.wine,pr)
+        if opts.backup is not None:
+            data = create_backup(manager,opts.backup).summary()
+        else:
+            saved = load_backup(opts.compare)
+            data = {"changes":[{"setting":k,"saved":old,"current":new}
+                               for k,old,new in compare_backup(saved,manager)]}
+    print(json.dumps(data,ensure_ascii=False,indent=2))
+    return 0
+
+
+# Only curated Winetricks verbs can ever reach the installer. No DLL name,
+# app-supplied URL, .config value or diagnostic line becomes a command.
+VC_YEARS = {"80":"2005","90":"2008","100":"2010","110":"2012","120":"2013","140":"2022"}
+COMPONENTS = {"vcrun"+year:"Visual C++ "+("2015–2022" if year=="2022" else year)
+              for year in VC_YEARS.values()}
+COMPONENTS.update({"d3dx9":"DirectX 9 · D3DX","d3dcompiler_43":"Direct3D Compiler 43",
+                   "d3dcompiler_47":"Direct3D Compiler 47","msxml6":"Microsoft XML 6",
+                   "dotnet45":"Microsoft .NET Framework 4.5","dotnet48":"Microsoft .NET Framework 4.8"})
+NET_RELEASE = {"4.5":378389,"4.5.1":378675,"4.5.2":379893,"4.6":393295,"4.6.1":394254,
+               "4.6.2":394802,"4.7":460798,"4.7.1":461308,"4.7.2":461808,"4.8":528040}
+
+
+def dll_verb(name):
+    name = name.lower()
+    match = re.fullmatch(r"(?:msvcp|msvcr|msvcm|atl|vcomp|mfc|mfcm)(80|90|100|110|120|140)u?\.dll",name)
+    if match:
+        return "vcrun"+VC_YEARS[match[1]]
+    if re.fullmatch(r"(?:vcruntime140(?:_1)?|concrt140|msvcp140_(?:1|2|atomic_wait|codecvt_ids))\.dll",name):
+        return "vcrun2022"
+    if re.fullmatch(r"d3dx9_(?:2[4-9]|3[0-9]|4[0-3])\.dll",name):
+        return "d3dx9"
+    if name in ("d3dcompiler_43.dll","d3dcompiler_47.dll","msxml6.dll"):
+        return name[:-4]
+    return None
+
+
+@dataclass(frozen=True)
+class Need:
+    verb: str
+    evidence: str
+    state: str
+    offer: bool = False
+    checked: bool = False
+
+    @property
+    def title(self):
+        if self.verb.startswith("dotnet") and not self.offer:
+            return "Microsoft .NET Framework"
+        return COMPONENTS[self.verb]
+
+
+@dataclass(frozen=True)
+class DependencyPlan:
+    path: Path
+    stamp: tuple
+    image: str
+    prefix: Path
+    kind: str
+    needs: tuple
+    notes: tuple
+    missing: tuple
+    loader: str
+    installer: str
+    tools: tuple
+
+
+def diagnostic_dlls(record):
+    if not record or record.mode=="import":
+        return ()
+    names = {m.lower() for m in re.findall(
+        r"""import_dll\s+Library\s+["']?([a-z0-9.+_-]{1,120}\.dll)\b""",record.log,re.I)}
+    if record.dll:
+        names.add(record.dll.lower())
+    return tuple(sorted(names)[:64])
+
+
+def local_dlls(folder):
+    try:
+        return {p.name.lower():p for p in folder.iterdir()
+                if p.suffix.lower()==".dll" and p.is_file()}
+    except OSError:
+        return {}
+
+
+def dependencies(manager,exe,missing=()):
+    manager.check()
+    pr = manager.profile
+    path = Path(exe).resolve(strict=True)
+    if path.suffix.lower()!=".exe" or not path.is_file():
+        raise Problem("Выбери установленный EXE.")
+    before = file_stamp(path)
+    imports = set()
+    try:
+        image,is_dll = pe_header(path,imports)
+    except (ValueError,OSError) as exc:
+        raise Problem("Не удалось прочитать таблицу импорта Windows PE.") from exc
+    if is_dll or not any(cpu in image for cpu in ("I386","AMD64")):
+        raise Problem("Поддерживаются программы Windows x86 и x86-64.")
+    full = r"microsoft\net framework setup\ndp\v4\full"
+    keys = ["software\\"+full,"software\\wow6432node\\"+full]
+    arch,system = registry_snapshot(pr.path/"system.reg",keys)
+    if arch not in ("win32","win64") or (arch=="win32" and "AMD64" in image):
+        raise Problem("Проверь архитектуру префикса и программы перед подбором библиотек.")
+    win = pr.path/"drive_c/windows"
+    local = local_dlls(path.parent)
+    notes = []
+    # Follow only direct neighbours of the EXE, bounded in number. This covers
+    # native vendor DLLs which themselves import an older VC++ runtime.
+    for name in sorted(imports.intersection(local))[:32]:
+        file = local[name]
+        if file.is_symlink() or dll_verb(name):
+            continue
+        extra = set()
+        try:
+            if pe_header(file,extra)[1]:
+                imports.update(extra)
+        except (ValueError,OSError):
+            continue
+    folders = [win/("syswow64" if arch=="win64" and "I386" in image else "system32")]
+    if "AnyCPU" in image and arch=="win64":
+        folders.append(win/"system32")
+    known = {}
+    for folder in folders:
+        known.update(local_dlls(folder))
+    log = pr.path/"winetricks.log"
+    installed = set()
+    if not log.is_symlink() and log.is_file():
+        installed = set(read_small(log,2**20).decode("utf-8","replace").splitlines())
+    failed = set(missing)
+    by_verb = {}
+    for name in sorted(imports|failed):
+        verb = dll_verb(name)
+        if verb:
+            by_verb.setdefault(verb,[]).append(name)
+        elif name in failed:
+            notes.append(name+" · нет однозначного пакета. Проверь комплект поставки программы.")
+    needs = []
+    for verb,names in sorted(by_verb.items()):
+        problems = set(names)&failed
+        absent = set(names)-local.keys()-known.keys()
+        evidence = ", ".join(names)+(" · ошибка Wine" if problems else " · импорт PE")
+        if verb in installed or (verb=="vcrun2022" and installed.intersection({"vcrun2015","vcrun2017","vcrun2019"})):
+            state = "Отмечено в Winetricks. Проверь разрядность и порядок загрузки." if problems or absent else "Есть запись в Winetricks"
+            needs.append(Need(verb,evidence,state))
+        elif problems.intersection(local):
+            needs.append(Need(verb,evidence,"DLL рядом с EXE не загрузилась. Сверь её версию и разрядность."))
+        elif absent or problems:
+            # A Wine implementation may exist without a file at the expected path.
+            needs.append(Need(verb,evidence,"Кандидат на установку",True,True))
+        else:
+            needs.append(Need(verb,evidence,"DLL найдены. Загрузка ещё не проверена."))
+    cfg = path.with_name(path.name+".config")
+    runtime = None
+    if cfg.is_file():
+        try:
+            runtime = runtime_target(cfg)
+        except (ValueError,OSError,ET.ParseError,LookupError):
+            notes.append("Не удалось прочитать .exe.config. Проверь требуемую версию .NET.")
+    if runtime and runtime[0]=="v4.0" and runtime[1] in NET_RELEASE:
+        version = runtime[1]
+        verb = "dotnet45" if version=="4.5" else "dotnet48"
+        requested = ".exe.config · .NET Framework "+version
+        records = [system[k] for k in keys]
+        release = max([v["release"] for v in records if v.get("install")==1 and
+                       isinstance(v.get("release"),int)]+[0])
+        present = (any(records) or any(t.startswith("dotnet4") for t in installed)
+                   or any((win/"Microsoft.NET"/folder/"v4.0.30319/clr.dll").is_file()
+                          for folder in ("Framework","Framework64")))
+        if release>=NET_RELEASE[version]:
+            needs.append(Need(verb,requested,f"В реестре есть подходящая версия · Release {release}"))
+        elif present:
+            needs.append(Need(verb,requested,"Уже есть признаки .NET 4.x. Автоматическая замена отключена."))
+        else:
+            needs.append(Need(verb,requested,"По выбору. Установка может удалить Wine Mono и изменить настройки Windows.",
+                              True,False))
+    elif "CLR" in image or runtime:
+        notes.append("Уточни версию .NET по установщику. По одному имени mscoree.dll версия не определяется.")
+    if cfg.is_file() and cfg.is_symlink():
+        notes.append("Конфигурация EXE доступна по ссылке. Проверь источник перед установкой.")
+    if len(notes)>8:
+        notes = notes[:8]+["Есть и другие зависимости без подходящего пакета."]
+    loader = installer = ""
+    if pr.kind=="wine":
+        try:
+            loader = get_loader(manager.reg.loader)
+        except Problem:
+            pass
+        binary = shutil.which("winetricks")
+        if binary:
+            installer = os.path.abspath(binary)
+    if file_stamp(path)!=before:
+        raise Problem("EXE изменился во время проверки.")
+    tools = tuple(file_stamp(f) for f in (loader,installer) if f)
+    return DependencyPlan(path,before,image,pr.path,pr.kind,tuple(needs),tuple(notes),tuple(missing),
+                          loader,installer,tools)
+
+
+def optional_dependencies(manager,exe):
+    """Keep normal launch checks available for unsupported import tables."""
+    try:
+        return dependencies(manager,exe)
+    except (Problem,OSError,ValueError):
+        return None
+
+
+def install_dependencies(manager,plan,selected,progress):
+    if (manager.profile.kind!="wine" or not plan.installer or not plan.loader or
+            not selected or len(set(selected))!=len(selected) or
+            not set(selected)<={n.verb for n in plan.needs if n.offer and n.verb in COMPONENTS}):
+        raise Problem("Нет подтверждённого набора компонентов для обычного Wine.")
+    def verify():
+        if dependencies(manager,plan.path,plan.missing)!=plan:
+            raise Problem("Программа, Wine или зависимости изменились. Повтори проверку.")
+        drive = manager.prefix/"drive_c"
+        if resolved(manager.dos/"c:")!=drive or drive.is_symlink():
+            raise Problem("Диск C: должен указывать на drive_c выбранного префикса.")
+        for path in (drive/"windows",drive/"windows/system32",drive/"windows/syswow64"):
+            if resolved(path)!=path:
+                raise Problem("Системная папка Windows ведёт за пределы ожидаемого пути.")
+    with manager.lock():
+        verify()
+        backup = create_backup(manager,"Перед установкой · "+", ".join(selected)[:65],progress,locked=True)
+        verify()
+        check_backup_source(manager)
+        env = {k:v for k,v in os.environ.items() if not k.startswith(("WINE","W_"))}
+        env.update(WINEPREFIX=str(manager.prefix),WINE=plan.loader,WINETRICKS_LATEST_VERSION_CHECK="disabled")
+        for variable,filename in (("WINESERVER","wineserver"),("WINE64","wine64")):
+            sibling = Path(plan.loader).with_name(filename)
+            if sibling.is_file() and os.access(sibling,os.X_OK):
+                env[variable] = str(sibling)
+        progress.start_installer(selected)
+        try:
+            # Never source a downloaded script or construct a shell command.
+            # Winetricks owns downloads, validation and the Windows installers.
+            with tempfile.TemporaryFile() as output:
+                status = sp.run([plan.installer,"-q",*selected],cwd="/",env=env,stdin=sp.DEVNULL,
+                                stdout=output,stderr=sp.STDOUT).returncode
+                output.seek(max(0,output.tell()-4096))
+                tail = decode_output(output.read(4096))
+            if status:
+                return (backup,f"Winetricks завершился с кодом {status}. Часть настроек могла измениться.",
+                        tail or "Установщик не оставил сообщений.")
+            updated = dependencies(manager,plan.path)
+            pending = [n.verb for n in updated.needs if n.verb in selected and n.offer]
+            result = "Winetricks завершил установку. Проверь запуск программы."
+            if pending:
+                result += "\nПосле проверки остались вопросы по "+", ".join(pending)+"."
+            return backup,result,""
+        except (OSError,Problem,ValueError) as exc:
+            return backup,"Не удалось завершить установку или повторную проверку.",str(exc) or type(exc).__name__
 
 
 def rule_name(rule):
@@ -2555,6 +3423,10 @@ class Controller:
         self.traces = trace_dir()
         self.records = {r.key:r for r in reversed(load_traces(self.traces))}
         self.sessions = {}
+        self.origins = {}
+        self.backups = []
+        self.backup_warning = ""
+        self.comparison = None
         self.run_timer = 0
         self.recent = {}
         self.interfaces = {}
@@ -2591,7 +3463,9 @@ class Controller:
         self.split.set_min_sidebar_width(300)
         self.split.set_max_sidebar_width(430)
         self.split.set_sidebar_width_fraction(.38)
-        self.overlay.set_child(self.split)
+        self.split.set_vexpand(True)
+        self.main_box = box(self.split,gap=0)
+        self.overlay.set_child(self.main_box)
         small = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 760sp"))
         small.add_setter(self.split,"collapsed",True)
         self.win.add_breakpoint(small)
@@ -2671,8 +3545,10 @@ class Controller:
         self.win.get_clipboard().set(clean(value))
         self.note("Скопировано")
 
-    def dialog(self, title, body="", actions=(), child=None):
+    def dialog(self, title, body="", actions=(), child=None, *, wide=False):
         dia = Adw.AlertDialog.new(clean(title),clean(body))
+        if wide and hasattr(dia,"set_prefer_wide_layout"):
+            dia.set_prefer_wide_layout(True)
         dia.set_heading_use_markup(False)
         dia.set_body_use_markup(False)
         if child is not None:
@@ -2708,7 +3584,7 @@ class Controller:
         area.set_min_content_height(260)
         self.dialog(title,actions=[("Копировать",lambda:self.copy(body),None)],child=area)
 
-    def work(self, msg, job, success, silent=False):
+    def work(self, msg, job, success, silent=False, progress=None):
         if self.dead or self.busy:
             if self.busy and not silent:
                 self.note("Идёт обновление. Повтори действие через секунду.")
@@ -2721,11 +3597,31 @@ class Controller:
             self.busy = True
             self.generation += 1
         generation = self.generation
+        if progress:
+            caption = label(msg)
+            bar = Gtk.ProgressBar(hexpand=True)
+            cancel = button("Отменить",progress.request_cancel)
+            panel = box(box(caption,bar,gap=4),cancel,pad=12,horizontal=True)
+            self.main_box.append(panel)
+            def tick():
+                stage,amount,total = progress.status
+                cancel.set_sensitive(not progress.installing)
+                if total:
+                    bar.set_fraction(min(1,amount/total))
+                    stage += f"  ·  {byte_size(amount)} из {byte_size(total)}"
+                else:
+                    bar.pulse()
+                caption.set_text(stage)
+                return True
+            timer = GLib.timeout_add(120,tick)
         if not silent:
             self.split.set_sensitive(False)
             self.spinner.start()
             self.count.set_text(msg)
         def done(result, error):
+            if progress:
+                GLib.source_remove(timer)
+                self.main_box.remove(panel)
             if silent:
                 self.polling = False
                 if self.modal or generation != self.generation:
@@ -2739,7 +3635,9 @@ class Controller:
                 self.spinner.stop()
                 self.counter()
             try:
-                if error is not None:
+                if progress and not progress.installing and progress.cancel.is_set() and isinstance(error,Problem):
+                    self.note("Операция отменена")
+                elif error is not None:
                     if silent:
                         self.count.set_text("Ошибка обновления · повтори вручную")
                     else:
@@ -2775,11 +3673,13 @@ class Controller:
                  ("Недавно подключённые",lambda:self.category.set_selected(7)),
                  ("Сверить порты с реестром Wine",lambda:self.verify_slot("COM")),
                  ("Диагностика EXE…",self.trace_exe),("Журнал запусков",self.show_runs),
-                 ("Разобрать журнал Wine…",self.open_log)]
+                 ("Разобрать журнал Wine…",self.open_log),("Резервные копии",self.show_backups),
+                 ("Найти библиотеки EXE…",self.find_components)]
         if Path(__file__).parent != Path("/usr/bin"):
             items.append(("Установить ярлык",lambda:self.report("Ярлык установлен",str(install()))))
         shortcuts = {0:"<Control>b",1:"<Control>n",3:"<Control>o",9:"F5",10:"F1",11:"<Control>f",
-                     12:"<Control>p",13:"<Control><Shift>p",16:"<Control>d",17:"<Control>j"}
+                     12:"<Control>p",13:"<Control><Shift>p",16:"<Control>d",17:"<Control>j",
+                     19:"<Control>r",20:"<Control>l"}
         for i,(name,fn) in enumerate(items):
             action = Gio.SimpleAction.new("cmd"+str(i),None)
             def activate(*_, cb=fn):
@@ -2914,6 +3814,7 @@ class Controller:
 
     def select_profile(self, pr):
         pr.check()
+        self.comparison = None
         self.manager = Manager(pr.path,self.loader,pr)
         self.profile = pr
         self.update_caption()
@@ -3063,9 +3964,14 @@ class Controller:
             self.populate()
             if after:
                 after()
+            elif not silent and self.mode=="backups":
+                self.read_backups()
         self.work("Обновление…",read,loaded,silent)
 
     def counter(self):
+        if self.mode=="backups":
+            self.count.set_text(f"Копий  {self.nshown}   ·   Всего  "+byte_size(sum(b.packed for b in self.backups)))
+            return
         if self.mode=="runs":
             self.count.set_text(f"В журнале  {self.nshown}   ·   Выполняется  {len(self.sessions)}")
             return
@@ -3074,12 +3980,18 @@ class Controller:
     def filter_change(self,*_):
         self.mode = FILTERS[self.category.get_selected()][0]
         self.search.set_property("placeholder-text",{"runs":"Программа, ошибка или код выхода",
-                "programs":"Имя программы, EXE или порт"}.get(self.mode,"Путь, VID:PID или серийный номер"))
+                "programs":"Имя программы, EXE или порт","backups":"Название копии, дата или префикс"}.get(
+                    self.mode,"Путь, VID:PID или серийный номер"))
         self.add_button.set_icon_name("list-add-symbolic" if self.mode=="programs" else "folder-new-symbolic")
         self.add_button.set_tooltip_text("Создать профиль" if self.mode=="programs" else "Добавить папку")
         if self.mode=="runs":
             self.add_button.set_icon_name("document-open-symbolic")
             self.add_button.set_tooltip_text("Разобрать журнал Wine")
+        if self.mode=="backups":
+            self.add_button.set_icon_name("list-add-symbolic")
+            self.add_button.set_tooltip_text("Создать копию")
+            self.read_backups()
+            return
         self.populate()
 
     def toggle_system(self):
@@ -3117,7 +4029,12 @@ class Controller:
             self.nshown += 1
             if key == pick:
                 self.rows.select_row(row)
-        if self.mode=="runs":
+        if self.mode=="backups":
+            for b in self.backups:
+                if all(t in (b.name+" "+b.source+" "+b.date).casefold() for t in wanted):
+                    add(b.key,b.name,b.date+"  ·  "+byte_size(b.packed),display_path(b.source),
+                        "backups",b,b.source!=str(self.profile.path))
+        elif self.mode=="runs":
             for record in reversed(self.records.values()):
                 terms = " ".join((record.name,record.outcome,record.heading,record.summary())).casefold()
                 if all(t in terms for t in wanted):
@@ -3173,7 +4090,8 @@ class Controller:
                         status = f"Интерфейсов  {len(group)}" + (f"  ·  С ограничениями  {missing}" if missing else "")
                     add(key,group[0].title,overview,status,group[0].kind,tuple(group),bool(alerts or missing),slots)
         empty = label("Нет совпадений" if wanted else
-             {"links":"Назначений пока нет","programs":"Нет профилей","recent":"Нет новых подключений","runs":"Нет запусков"}.get(
+             {"links":"Назначений пока нет","programs":"Нет профилей","recent":"Нет новых подключений",
+              "runs":"Нет запусков","backups":"Нет резервных копий"}.get(
                  self.mode,"Нет устройств"),"dim-label",True)
         empty.set_xalign(.5)
         self.rows.set_placeholder(empty)
@@ -3189,14 +4107,26 @@ class Controller:
         value = row.obj if row else None
         if row:
             self.chosen[self.mode] = row.key
-        self.heading.set_title({"links":"Назначение","programs":"Профиль программы","runs":"Диагностика запуска"}.get(self.mode,"Свойства"))
+        self.heading.set_title({"links":"Назначение","programs":"Профиль программы","runs":"Диагностика запуска",
+                                "backups":"Резервные копии"}.get(self.mode,"Свойства"))
         self.heading.set_subtitle("Все префиксы" if self.mode=="runs" else clean(self.profile.title))
         page = box(gap=18,pad=20)
+        if self.mode=="backups" and self.backup_warning:
+            page.append(label(self.backup_warning,"warning",True))
         if self.mode!="runs" and self.warning and (value is not None or prefix_ok(self.profile.path)):
             page.append(label(self.warning,"warning",True))
             page.append(button("Выбрать префикс",self.pick_prefix))
         if value is None:
-            if self.mode=="runs":
+            if self.mode=="backups":
+                searching = self.search.get_text().strip()
+                status = Adw.StatusPage(title="Нет совпадений" if searching else "Сохрани рабочий префикс",
+                    description="Проверь запрос." if searching else
+                        "После обновления Wine можно сравнить настройки и восстановить копию в отдельную папку.",
+                    icon_name=SYMBOLS["backups"])
+                buttons = button("Сбросить поиск",lambda:self.search.set_text("")) if searching else (
+                    button("Создать резервную копию…",self.backup_prompt,style="suggested-action") if self.ready
+                    else button("Выбрать префикс",self.pick_prefix))
+            elif self.mode=="runs":
                 searching = self.search.get_text().strip()
                 status = Adw.StatusPage(title="Нет совпадений" if searching else "Журнал запусков",
                     description="Проверь запрос." if searching else
@@ -3255,6 +4185,8 @@ class Controller:
             selector.connect("notify::selected",switch)
             self.group(page,"Интерфейсы USB · "+value[0].parent).add(selector)
             self.device_details(page,value[index])
+        elif isinstance(value,Backup):
+            self.backup_details(page,value)
         elif isinstance(value,LaunchRecord):
             self.run_details(page,value)
         elif isinstance(value,SavedProgram):
@@ -3389,12 +4321,234 @@ class Controller:
         page.append(do)
 
     def add_item(self):
-        if self.mode=="programs":
+        if self.mode=="backups":
+            self.backup_prompt()
+        elif self.mode=="programs":
             self.add_program()
         elif self.mode=="runs":
             self.open_log()
         else:
             self.pick_folder()
+
+    def show_backups(self):
+        self.search.set_text("")
+        if self.mode=="backups":
+            self.read_backups()
+        else:
+            self.category.set_selected(9)
+        self.split.set_show_content(False)
+
+    def read_backups(self,select=None):
+        def read():
+            try:
+                items,damaged = list_backups()
+                note = f"Пропущено недоступных или повреждённых копий · {damaged}" if damaged else ""
+                return items,note
+            except (OSError,Problem) as exc:
+                return [],str(exc)
+        def loaded(result):
+            self.backups,self.backup_warning = result
+            self.comparison = None
+            if select:
+                self.chosen["backups"] = select.key
+                self.search.set_text("")
+                self.split.set_show_content(True)
+            self.populate()
+        self.work("Читаю список копий…",read,loaded)
+
+    def program_matches(self,m,p):
+        return ((p.prefix,p.kind,p.runner)==(str(m.prefix),m.profile.kind,m.profile.runner)
+                and (p.kind!="wine" or p.loader==m.reg.loader) and resolved(p.exe)==Path(p.exe))
+
+    def find_components(self,exe=None,record=None,program=None):
+        if not exe:
+            return self.choose("Выбери EXE для проверки",self.profile.path/"drive_c",False,self.find_components)
+        m = self.manager
+        origin = self.origins.get(record.key) if record else None
+        def scan():
+            if program and (not self.program_matches(m,program) or load_programs().get(program.name)!=program):
+                raise Problem("Изменился профиль, путь или загрузчик. Выбери профиль заново.")
+            if record and origin!=(m.profile,m.reg.loader,str(exe),file_stamp(exe)):
+                raise Problem("EXE или префикс изменился после запуска. Начни новую диагностику.")
+            return dependencies(m,exe,diagnostic_dlls(record))
+        self.work("Проверяю библиотеки…",scan,lambda plan:self.component_dialog(m,plan,program))
+
+    def component_dialog(self,m,plan,program=None,proceed=None):
+        page = box(gap=10)
+        switches = {}
+        enabled = plan.kind=="wine" and plan.loader and plan.installer
+        if plan.needs:
+            group = self.group(page,"")
+            for n in plan.needs:
+                title = n.title
+                description = n.evidence+"\n"+n.state
+                if n.offer and enabled:
+                    row = Adw.SwitchRow(title=title)
+                    row.set_use_markup(False)
+                    row.set_subtitle(clean(description))
+                    row.set_active(n.checked)
+                    switches[n.verb] = row
+                else:
+                    row = pref(title,description)
+                    row.set_subtitle_lines(0)
+                group.add(row)
+        if not plan.needs and not plan.notes:
+            page.append(label("Среди проверенных импортов нет известных пакетов для установки.",wrap=True))
+        for note in plan.notes:
+            page.append(label(note,"dim-label",True))
+        if plan.kind!="wine":
+            note = "Для этой бутылки открой «Зависимости» в Bottles. Системный Winetricks использоваться не будет."
+        elif not plan.loader:
+            note = "Выбери загрузчик Wine в меню."
+        elif not plan.installer and any(n.offer for n in plan.needs):
+            note = "Установи Winetricks на Fedora командой sudo dnf install winetricks и повтори проверку."
+        elif switches:
+            note = ("Закрой программы префикса. После резервного копирования Winetricks (-q) "
+                    "установит компоненты для всего префикса. Отмена доступна до начала установки.")
+        else:
+            note = "Автоматическая установка не требуется. Для динамических зависимостей проверь журнал запуска."
+        area = scroll(page)
+        area.set_min_content_width(260)
+        area.set_propagate_natural_height(True)
+        area.set_max_content_height(280)
+        actions = []
+        if proceed:
+            actions.append(("Запустить без установки",proceed,None))
+        if switches:
+            def install_selected():
+                if self.manager is not m or any(getattr(task,"prefix",None)==m.prefix and
+                        not task.done.is_set() for task in self.sessions.values()):
+                    raise Problem("Проверь префикс и дождись завершения его программ.")
+                if program and load_programs().get(program.name)!=program:
+                    raise Problem("Профиль изменился. Повтори проверку.")
+                selected = tuple(k for k,v in switches.items() if v.get_active())
+                progress = BackupProgress()
+                def finished(result):
+                    b,message,log = result
+                    def review():
+                        self.show_backups()
+                        self.chosen["backups"] = b.key
+                        self.split.set_show_content(True)
+                    options = [("К резервной копии",review,None)]
+                    if log:
+                        options.append(("Подробности",lambda:self.trace_view(log),None))
+                    elif proceed:
+                        options.append(("Запустить программу",proceed,False))
+                    self.dialog("Установка компонентов",message+"\n\nКопия · "+b.name,options).set_response_label("close","Закрыть")
+                self.work("Создание резервной копии…",
+                          lambda:install_dependencies(m,plan,selected,progress),finished,progress=progress)
+            actions.append(("Скачать и установить",install_selected,False))
+        summary = plan.path.name+"  ·  "+plan.image+"\n"+display_path(plan.prefix)
+        dlg = self.dialog("Библиотеки программы",summary,actions,
+                          box(area,label(note,wrap=True),gap=12),wide=True)
+        if switches:
+            def changed(*_):
+                dlg.set_response_enabled(str(len(actions)-1),any(v.get_active() for v in switches.values()))
+            for switch in switches.values():
+                switch.connect("notify::active",changed)
+            changed()
+
+    def backup_prompt(self):
+        if not self.ready:
+            return self.error("Выбери рабочий префикс перед копированием.")
+        m = self.manager
+        name = Gtk.Entry(text=m.profile.name[:64]+" · "+time.strftime("%d.%m.%Y %H:%M"),
+                         max_length=90,placeholder_text="Например, EVAC работает")
+        fields = box(label("Название","heading"),name,
+                     label("Хранилище · "+display_path(backup_home()),"dim-label",True))
+        def create():
+            if m is not self.manager or any(getattr(task,"prefix",None)==m.prefix and
+                    not task.done.is_set() for task in self.sessions.values()):
+                raise Problem("Проверь выбранный префикс и дождись завершения его программ.")
+            title = name.get_text()
+            progress = BackupProgress()
+            self.work("Копирование…",lambda:create_backup(m,title,progress),self.read_backups,
+                      progress=progress)
+        self.dialog("Создать резервную копию?",display_path(m.prefix)+
+            "\n\nЗакрой все программы этого префикса. В копию войдут файлы, реестр, назначения и профили программ. "
+            "Ссылки на внешние диски сохранятся без содержимого дисков. Архив локальный, без шифрования.",
+            [("Создать",create,False)],fields)
+
+    def backup_details(self,page,b):
+        icon = Gtk.Image.new_from_icon_name(SYMBOLS["backups"])
+        icon.set_pixel_size(32)
+        icon.add_css_class("accent")
+        page.append(box(icon,box(label(b.name,"title-2",True),
+            label(b.date+"  ·  "+byte_size(b.packed)+" в архиве","dim-label",True),gap=3),horizontal=True,gap=14))
+        group = self.group(page,"Сохранено")
+        self.info(group,"Префикс",display_path(b.source))
+        runner = b.settings.get("Пакет Wine") or b.settings.get("Раннер") or KINDS[b.kind]
+        self.info(group,"Среда",runner+"  ·  "+b.settings.get("Архитектура","архитектура неизвестна"))
+        self.info(group,"Объём файлов",f"{byte_size(b.size)}  ·  Профилей программ  {len(b.profiles)}")
+        if self.ready:
+            if b.source!=str(self.manager.prefix):
+                page.append(label("Для сравнения выбран другой префикс · "+display_path(self.manager.prefix),"warning",True))
+            def compare():
+                m = self.manager
+                def display(changes):
+                    self.comparison = (b.key,m,changes)
+                    self.populate()
+                self.work("Сравниваю настройки…",lambda:compare_backup(b,m),display)
+            active = self.comparison and self.comparison[:2]==(b.key,self.manager)
+            page.append(button("Сравнить заново" if active else "Сравнить настройки",compare))
+            if active:
+                changes = self.comparison[2]
+                if not changes:
+                    page.append(label("Проверенные настройки совпадают.","success",True))
+                else:
+                    diff = self.group(page,f"Изменения  ·  {len(changes)}")
+                    def value(v):
+                        return "не задано" if v is None else v or "пустое значение"
+                    for key,old,new in changes[:5]:
+                        row = pref(key,"В копии    "+value(old)+"\nСейчас    "+value(new))
+                        row.set_subtitle_lines(0)
+                        diff.add(row)
+                    if len(changes)>5:
+                        def details():
+                            body = "\n\n".join(k+"\nВ копии    "+value(a)+"\nСейчас    "+value(c)
+                                               for k,a,c in changes)
+                            self.report("Изменения с локальными путями",body)
+                        page.append(button("Все изменения…",details))
+        page.append(button("Восстановить в новую папку…",lambda:self.restore_prompt(b),style="suggested-action"))
+        page.append(label("Исходный префикс останется на месте. Версия Wine и системные права не изменятся.",
+                          "dim-label",True))
+        if self.ready:
+            page.append(button("Создать резервную копию…",self.backup_prompt))
+        def remove():
+            self.work("Удаляю выбранную копию…",lambda:remove_backup(b),lambda _:self.read_backups())
+        page.append(button("Удалить копию…",lambda:self.dialog("Удалить резервную копию?",
+            b.name+"\n"+b.date+" · "+display_path(b.source)+"\n\nАрхив будет удалён безвозвратно. "
+            "Исходный и восстановленные префиксы сохранятся.",[("Удалить копию",remove,True)])))
+
+    def restore_prompt(self,b):
+        path = Gtk.Entry(text=str(restore_default(b)))
+        fields = box(label("Новая папка","heading"),path)
+        duplicate = Adw.SwitchRow(title="Добавить копии профилей")
+        if b.profiles:
+            duplicate.set_subtitle("Только программы внутри этого префикса")
+            group = self.group(fields,"")
+            group.add(duplicate)
+        def restore():
+            destination,copy = path.get_text(),duplicate.get_active()
+            progress = BackupProgress()
+            def completed(dest):
+                note = "Восстановлено в "+str(dest)
+                if copy:
+                    try:
+                        count = copy_backup_programs(b,dest)
+                        note += f"\nДобавлено профилей · {count} из {len(b.profiles)}"
+                    except (OSError,Problem,ValueError) as exc:
+                        note += "\nНе удалось скопировать профили · "+str(exc)
+                def switch():
+                    self.category.set_selected(0)
+                    self.select_profile(profile_for(dest,b.kind))
+                self.dialog("Префикс восстановлен",note+"\n\nПеред запуском проверь путь к Wine, ссылки и назначения. "
+                            "Программы не запускались.",[("Открыть копию",switch,False)]).set_response_label("close","Закрыть")
+            self.work("Восстановление…",lambda:restore_backup(b,destination,progress),completed,progress=progress)
+        self.dialog("Восстановить копию?",b.name+"  ·  "+byte_size(b.size)+
+                    "\n\nНужна новая папка. Сначала проверю SHA-256. Ссылки на внешние файлы и устройства останутся "
+                    "общими с исходным префиксом. Запускай только доверенные копии.",
+                    [("Восстановить",restore,False)],fields)
 
     def show_runs(self,key=None):
         if key and key in self.records:
@@ -3409,6 +4563,7 @@ class Controller:
         finished = [key for key in self.records if key not in self.sessions]
         for key in finished[:-HISTORY_LIMIT]:
             del self.records[key]
+            self.origins.pop(key,None)
 
     def show_launch_result(self,result):
         if isinstance(result,Inspection):
@@ -3417,6 +4572,8 @@ class Controller:
             return self.note(str(result))
         record = result.record
         self.sessions[record.key] = result
+        if getattr(result,"origin",None):
+            self.origins[record.key] = result.origin
         self.remember_record(record)
         if not self.run_timer:
             self.run_timer = GLib.timeout_add(450,self.collect_runs)
@@ -3505,7 +4662,8 @@ class Controller:
             self.work("Запуск с диагностикой…",launch,self.show_launch_result)
         caption = "Перед запуском будут проверены назначения профиля." if program else "Запуск без проверок приборов из профиля."
         body = display_path(exe)+"\n"+display_path(manager.prefix)
-        actions = [("Запустить",run,False)]
+        actions = [("Библиотеки…",lambda:self.find_components(exe,program=program),None),
+                   ("Запустить",run,False)]
         self.dialog("Диагностика запуска",body,actions,box(area,group,label(caption,"dim-label",True),gap=12))
 
     def open_log(self):
@@ -3569,6 +4727,9 @@ class Controller:
         if r.log:
             page.append(button("Показать журнал…",lambda:self.trace_view(r.log)))
         if not in_progress:
+            origin = self.origins.get(r.key)
+            if origin and origin[:2]==(self.profile,self.loader):
+                page.append(button("Найти библиотеки…",lambda:self.find_components(origin[2],r)))
             page.append(button("Сводка для отправки…",lambda:self.report("Сводка запуска",r.summary()),
                                style="suggested-action"))
             saved = (self.traces/(r.key+".json")).is_file()
@@ -3581,6 +4742,7 @@ class Controller:
                 if file in trace_files(self.traces):
                     file.unlink(missing_ok=True)
                 self.records.pop(r.key,None)
+                self.origins.pop(r.key,None)
                 self.populate()
             note = "Локальная копия журнала будет удалена." if saved else "Исходные файлы останутся на месте."
             page.append(button("Удалить запись…",lambda:self.dialog("Удалить запись?",note,[("Удалить",forget,True)])))
@@ -3740,6 +4902,7 @@ class Controller:
             page.append(button("Проверить и запустить",lambda:self.run_program(p,True),style="suggested-action"))
             page.append(button("Запустить с диагностикой…",lambda:self.trace_prompt(p.exe,p)))
             page.append(button("Только проверить",lambda:self.run_program(p,False)))
+            page.append(button("Найти библиотеки…",lambda:self.find_components(p.exe,program=p)))
             page.append(button("Изменить профиль…",lambda:self.program_form(p.exe,p)))
             page.append(button("Выбрать другой EXE…",lambda:self.choose("Выбери EXE",self.profile.path/"drive_c",
                                         False,lambda path:self.program_form(path,p))))
@@ -3751,7 +4914,7 @@ class Controller:
         page.append(button("Удалить профиль…",lambda:self.dialog("Удалить профиль «"+p.name+"»?",
                           "Назначения, EXE и префикс сохранятся.",[("Удалить",remove,True)])))
 
-    def run_program(self,program,launch,trace=False,save=False,expected=None):
+    def run_program(self,program,launch,trace=False,save=False,expected=None,skip_offer=False):
         m = self.manager
         self.registry.clear()
         self.populate()
@@ -3761,9 +4924,21 @@ class Controller:
             with m.lock():
                 if expected and file_stamp(program.exe)!=expected:
                     raise Problem("EXE изменился со времени проверки. Обнови профиль.")
-                return check_program(m,program,launch,trace=trace,save=save)
+                plan = None
+                if not skip_offer and not trace and self.program_matches(m,program):
+                    plan = optional_dependencies(m,program.exe)
+                if launch and plan and any(n.offer for n in plan.needs):
+                    return plan,None
+                result,values = check_program(m,program,launch,trace=trace,save=save)
+                if not launch and plan and plan.needs:
+                    details = tuple(n.title+" · "+n.state for n in plan.needs)
+                    result = replace(result,details=result.details+details)
+                return result,values
         def done(pair):
             result,values = pair
+            if isinstance(result,DependencyPlan):
+                return self.component_dialog(m,result,program,
+                    lambda:self.run_program(program,True,expected=result.stamp,skip_offer=True))
             self.refresh(values=values,after=lambda:self.show_launch_result(result))
         self.work("Проверка профиля…",verify,done)
 
@@ -4034,8 +5209,29 @@ class Controller:
         self.choose("Выбери EXE",self.profile.path/"drive_c",False,self.launch)
 
     def launch(self,program):
-        pr, loader = self.profile, self.loader
-        self.work("Запуск…",lambda:start_program(pr,loader,program),self.show_launch_result)
+        m,loader = self.manager,self.loader
+        if not os.path.isabs(program):
+            # Built-in Wine tools such as regedit.exe have no local EXE to scan.
+            return self.work("Запуск…",lambda:start_program(m.profile,loader,program),self.show_launch_result)
+        def start(expected=None):
+            with m.lock():
+                if expected is not None:
+                    if resolved(program)!=expected.path or file_stamp(program)!=expected.stamp:
+                        raise Problem("EXE изменился со времени проверки. Выбери его заново.")
+                else:
+                    plan = optional_dependencies(m,program)
+                    if plan and any(n.offer for n in plan.needs):
+                        return plan
+                return start_program(m.profile,loader,program)
+        def ready(result):
+            if not isinstance(result,DependencyPlan):
+                return self.show_launch_result(result)
+            def proceed():
+                if self.manager is not m or self.loader!=loader:
+                    raise Problem("Префикс или загрузчик изменился. Выбери EXE заново.")
+                self.work("Запуск…",lambda:start(result),self.show_launch_result)
+            self.component_dialog(m,result,proceed=proceed)
+        self.work("Проверка EXE…",start,ready)
 
     def standard(self):
         path = Path.home()/".wine"
@@ -4060,6 +5256,8 @@ class Controller:
 
     def help(self):
         self.report(TITLE+"  "+VERSION,
+            "Ctrl+R — резервные копии. Закрой программы Wine перед созданием копии. Восстановление создаёт отдельную папку.\n\n"
+            "Ctrl+L — поиск библиотек EXE. Для обычного Wine после подтверждения создаётся копия и запускается Winetricks.\n\n"
             "В карточке «Что видит Windows…» проверяет порт, тип диска или модель HID через Windows API. "
             "Ctrl+D — диагностика EXE. Ctrl+J — журнал запусков. В профиле кнопка «Запустить с диагностикой…» также проверит приборы. "
             "Полный журнал может содержать пути, имена и адреса. Перед отправкой используй сводку.\n\n"
@@ -4356,6 +5554,16 @@ def main():
     opts = cli()
     if opts.bottles and not opts.prefix:
         raise Problem("Для --bottles укажи --prefix.")
+    if opts.dependencies is not None:
+        if not opts.prefix:
+            raise Problem("Укажи существующий префикс через --prefix.")
+        pr = profile_for(opts.prefix,opts.bottles or "auto")
+        plan = dependencies(Manager(pr.path,opts.wine,pr),opts.dependencies)
+        print(json.dumps(dict(image=plan.image,components=[asdict(n) for n in plan.needs],
+                              notes=plan.notes),ensure_ascii=False,indent=2))
+        return 0
+    if opts.backups or any(value is not None for value in (opts.backup,opts.compare,opts.restore)):
+        return backup_cli(opts)
     if opts.probe:
         if not opts.prefix:
             raise Problem("Для --probe укажи существующий префикс через --prefix.")
