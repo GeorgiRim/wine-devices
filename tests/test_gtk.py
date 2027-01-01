@@ -98,6 +98,35 @@ class Window(unittest.TestCase):
         self.click(name)
         self.until(lambda: not ui.busy and not ui.modal and ui.win.get_visible_dialog() is None)
 
+    def test_monitor_prompt_cancel_and_search(self):
+        ui = self.ui
+        (self.prefix/"dosdevices/c:").symlink_to("../drive_c")
+        exe = write_pe(self.prefix.parent/"setup.exe")
+        ui.install_prompt(exe)
+        dialog = ui.win.get_visible_dialog()
+        switch = next(c for c in widgets(dialog) if isinstance(c,w.Adw.SwitchRow))
+        self.assertTrue(switch.get_active())
+        self.confirm("Отмена")
+        self.assertFalse(w.list_backups()[0])
+        ui.last_install = w.InstallReport("setup.exe",self.prefix,"test","Код загрузчика 0",
+                                        ("C:\\Example.exe","C:\\Vendor.dll"),("HKCU · Test",),("PID 55 · UDP",))
+        ui.win.lookup_action("cmd22").activate(None)
+        dialog = ui.win.get_visible_dialog()
+        query = next(c for c in widgets(dialog) if isinstance(c,w.Gtk.SearchEntry))
+        view = next(c for c in widgets(dialog) if isinstance(c,w.Gtk.TextView))
+        picker = next(c for c in widgets(dialog) if isinstance(c,w.Gtk.DropDown))
+        def body():
+            buf = view.get_buffer()
+            return buf.get_text(*buf.get_bounds(),False)
+        self.assertIn("Vendor.dll",body())
+        query.set_text("example")
+        self.until(lambda: "Vendor.dll" not in body())
+        self.assertIn("Example.exe",body())
+        picker.set_selected(2)
+        query.set_text("")
+        self.until(lambda: "PID 55" in body())
+        self.confirm("Отмена")
+
     def test_components_confirm_and_restore_point(self):
         from test_components import imports, TRICKS
         ui = self.ui
