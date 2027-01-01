@@ -1,6 +1,6 @@
 %global appid io.github.GeorgiRim.WineDevices
 Name:           wine-devices-gnome
-Version:        2.5.0
+Version:        3.1.0
 Release:        0.1.beta1%{?dist}
 Summary:        Device manager for Wine and Bottles on GNOME
 License:        LicenseRef-Unspecified

@@ -582,3 +582,41 @@ class Window(unittest.TestCase):
         self.assertEqual(os.readlink(self.prefix/"dosdevices/d:"), str(directory))
         ui.focus_search()
         self.assertFalse(ui.split.get_show_content())
+
+    def test_wine_tools_open_catalog_and_cancel(self):
+        ui = self.ui
+        ui.win.lookup_action("cmd24").activate(None)
+        dialog = ui.win.get_visible_dialog()
+        self.assertEqual(dialog.get_heading(),"Инструменты Wine")
+        self.click("Открыть")
+        self.until(lambda: ui.win.get_visible_dialog() and
+                   ui.win.get_visible_dialog().get_heading()=="Справочник программ")
+        self.confirm("Отмена")
+        for action in (ui.evac_dialog,ui.route_dialog,ui.new_prefix,ui.runner_dialog,ui.setup_dialog):
+            action()
+            self.confirm("Отмена")
+        self.assertFalse(w.list_backups()[0])
+
+    def test_launch_detects_setup_and_cancel_is_non_destructive(self):
+        ui = self.ui
+        path = write_pe(self.prefix.parent/"Vendor-setup.exe")
+        with patch.object(ui,"choose",side_effect=lambda *args:args[-1](str(path))),patch.object(w.sp,"Popen") as run:
+            ui.exe()
+            self.assertEqual(ui.win.get_visible_dialog().get_heading(),"Похоже на установщик")
+            self.confirm("Отмена")
+            run.assert_not_called()
+
+    def test_profile_launch_options_persist(self):
+        ui = self.ui
+        exe = write_pe(self.prefix/"drive_c/Test.exe")
+        ui.program_form(exe)
+        self.confirm("Сохранить")
+        self.click("Параметры запуска…")
+        dialog = ui.win.get_visible_dialog()
+        choices = [c for c in widgets(dialog) if isinstance(c,w.Adw.ComboRow)]
+        self.assertEqual(len(choices),3)
+        choices[1].set_selected(1)
+        choices[2].set_selected(1)
+        self.confirm("Сохранить")
+        self.assertEqual(w.load_programs()["Test"].locale,"ru_RU.UTF-8")
+        self.assertEqual(w.load_programs()["Test"].graphics,"builtin")

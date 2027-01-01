@@ -164,3 +164,23 @@ class Monitor(unittest.TestCase):
         (self.p/"dosdevices/c:").unlink()
         with self.assertRaises(w.Problem):
             self.install()
+
+    def test_installer_hints(self):
+        self.assertEqual(w.installer_kind("Test-setup_5.exe"),"setup")
+        self.assertEqual(w.installer_kind("package.MSI"),"msi")
+        self.assertFalse(w.installer_kind("uninstall.exe"))
+        self.assertFalse(w.installer_kind("ITC.EVAC.exe"))
+
+    def test_command_line_monitor_always_copies(self):
+        from test_devices import ROOT
+        import sys
+        cmd=[sys.executable,str(ROOT/"wine-devices-gnome.py"),"--prefix",str(self.p),"--wine",str(self.loader)]
+        rows=json.loads(sp.check_output([*cmd,"--connections"]))
+        self.assertEqual(rows,[])
+        result=sp.run([*cmd,"--monitor-install",str(self.exe)],capture_output=True,timeout=12,check=True)
+        report=json.loads(result.stdout)
+        self.assertNotEqual(report["prefix"],str(self.p))
+        self.assertEqual(report["code"],0)
+        self.assertTrue(report["files"])
+        self.assertTrue(report["registry"])
+        self.assertFalse((self.p/"started").exists())
