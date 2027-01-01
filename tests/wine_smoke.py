@@ -15,12 +15,19 @@ def main():
         raise SystemExit("Запусти проверку в графическом сеансе.")
     with tempfile.TemporaryDirectory(prefix="wine-devices-check-") as home:
         prefix=Path(home)/"pfx"
-        manager=w.Manager(prefix,loader)
-        env=manager.reg.env()
+        env=w.Registry(prefix,loader).env()
         a,b=pty.openpty()
         try:
             sp.run([loader,"wineboot.exe","--init"],env=env,cwd="/",timeout=240,check=True)
+            manager=w.Manager(prefix,loader)
             print("Wine создал временный префикс.")
+            arch,results=w.run_probe(manager,["C:","COM73","HID:FFFF:0001"])
+            if results[0].error or results[0].value not in (2,3,4,5,6):
+                raise RuntimeError("GetDriveTypeW не подтвердил диск C.")
+            for result in results:
+                print(arch,result.target,result.description())
+                if result.error:
+                    raise RuntimeError("Ошибка Windows API в тестовом префиксе.")
             paths=[("COM73",w.Device("com","PTY",os.ttyname(b)).checked()),
                    ("HID FFFF:0001",w.Device("hid","Тестовый VID/PID",os.ttyname(b),"FFFF:0001").checked())]
             for key,d in paths:
